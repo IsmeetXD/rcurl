@@ -15,6 +15,39 @@ Protocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns lda
 Features: alt-svc AsynchDNS DoH HSTS HTTP2 HTTP3 HTTPS-proxy IPv6 Largefile libz brotli zstd NTLM SPNEGO SSL threadsafe UnixSockets
 ```
 
+## Installation
+
+### macOS (Apple Silicon / `aarch64-apple-darwin`)
+
+Download the prebuilt binary from [GitHub Releases](https://github.com/IsmeetXD/rcurl/releases/latest):
+
+```sh
+curl -LO https://github.com/IsmeetXD/rcurl/releases/download/v0.1.0/rcurl-v0.1.0-aarch64-apple-darwin.tar.gz
+tar -xzf rcurl-v0.1.0-aarch64-apple-darwin.tar.gz
+sudo mv rcurl-v0.1.0-aarch64-apple-darwin/rcurl /usr/local/bin/
+rcurl --version
+```
+
+*(Optional: move `librcurl.dylib` and `librcurl.a` to `/usr/local/lib/` if linking C/C++ programs with `-lrcurl`.)*
+
+### Linux & Intel macOS (Build from Source)
+
+Requires [Rust](https://rustup.rs/) (`cargo`) and a C compiler (`cc` / `gcc` / `clang`) + `cmake` (for `aws-lc-sys`):
+
+```sh
+cargo install --git https://github.com/IsmeetXD/rcurl.git
+rcurl --version
+```
+
+Or clone and build locally:
+
+```sh
+git clone https://github.com/IsmeetXD/rcurl.git
+cd rcurl
+cargo build --release
+sudo cp target/release/rcurl /usr/local/bin/
+```
+
 ## Quick Start
 
 ```sh
