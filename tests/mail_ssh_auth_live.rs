@@ -7,6 +7,8 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use rcurl::ffi::{curl_easy_cleanup, curl_easy_init, curl_easy_perform};
+use russh::keys::agent::client::AgentClient;
+use russh::keys::agent::server as agent_server;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{PrivateKey, PublicKeyBase64};
@@ -18,6 +20,7 @@ use russh_sftp::protocol::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::Sha256;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
@@ -843,6 +846,32 @@ impl russh::server::Handler for TestSshConn {
         }
     }
 
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if user != "kbuser" {
+            return Ok(Auth::reject());
+        }
+        match response {
+            None => Ok(Auth::Partial {
+                name: Cow::Borrowed("Auth"),
+                instructions: Cow::Borrowed("Enter password"),
+                prompts: Cow::Owned(vec![(Cow::Borrowed("Password: "), false)]),
+            }),
+            Some(mut resp) => {
+                let ans = resp.next().map(|b| String::from_utf8_lossy(&b).to_string());
+                if ans.as_deref() == Some("kbpass") {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+        }
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
@@ -1119,6 +1148,46 @@ async fn test_sftp_and_scp_live() {
         curl_easy_cleanup(e);
         curl_easy_cleanup(e_rej);
     }
+
+    // 8. SSH keyboard-interactive + SSH_AUTH_SOCK agent authentication
+    let kb_url = format!("sftp://kbuser:kbpass@127.0.0.1:{}/home/tester/hello.txt", addr.port());
+    let out_kb = run_rcurl(&["-k", &kb_url]).await;
+    assert!(out_kb.status.success(), "SSH keyboard-interactive failed: {:?}", String::from_utf8_lossy(&out_kb.stderr));
+    assert_eq!(out_kb.stdout, b"hello-sftp-and-scp!");
+
+    #[derive(Clone)]
+    struct DummyAgent;
+    impl agent_server::Agent for DummyAgent {}
+    let agent_sock = dir.path().join("ssh_agent.sock");
+    let agent_listener = tokio::net::UnixListener::bind(&agent_sock).unwrap();
+    let listener_stream = Box::pin(futures_util::stream::unfold(agent_listener, |l| async move {
+        let item = l.accept().await.map(|(s, _)| s);
+        Some((item, l))
+    }));
+    tokio::spawn(async move {
+        let _ = agent_server::serve(listener_stream, DummyAgent).await;
+    });
+    let mut aclient = AgentClient::connect_uds(&agent_sock).await.unwrap();
+    aclient.add_identity(&client_kp, &[]).await.unwrap();
+
+    let agent_url = format!("sftp://tester@127.0.0.1:{}/home/tester/hello.txt", addr.port());
+    let sock_str = agent_sock.to_string_lossy().to_string();
+    let out_agent = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(rcurl_bin())
+            .env("SSH_AUTH_SOCK", &sock_str)
+            .env("HOME", dir.path())
+            .args(["-q", "-k", &agent_url])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_agent.status.success(),
+        "SSH agent auth failed: {:?}",
+        String::from_utf8_lossy(&out_agent.stderr)
+    );
+    assert_eq!(out_agent.stdout, b"hello-sftp-and-scp!");
 }
 
 // ---------------------------------------------------------------------------

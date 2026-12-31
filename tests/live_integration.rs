@@ -1213,7 +1213,7 @@ async fn live_advanced_features_and_library_api() {
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: rcurl"));
 
     let bad = run_rcurl(&["-s", "--definitely-invalid-flag", &format!("{base}/hello")]).await;
-    assert_eq!(bad.status.code(), Some(48));
+    assert_eq!(bad.status.code(), Some(2));
 
     let outcome = rcurl::Easy::new(format!("{base}/hello"))
         .perform()

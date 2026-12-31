@@ -481,6 +481,66 @@ async fn execute_http_once<'s, 'obj: 's>(
                     ""
                 };
 
+                let mut failed_altsvc: Vec<(String, String, u16)> = Vec::new();
+                let alt_entry_opt = if cfg.alt_svc_file.is_some()
+                    && current_url.scheme() == "https"
+                    && proxy_cfg_now.is_none()
+                    && cfg.unix_socket.is_none()
+                    && cfg.abstract_unix_socket.is_none()
+                    && pinned_h1.is_none()
+                    && let Some(host) = current_url.host_str()
+                {
+                    let port = current_url.port_or_known_default().unwrap_or(443);
+                    let allow_h3 = matches!(
+                        cfg.http_version,
+                        HttpVersionPref::Any | HttpVersionPref::Http3 | HttpVersionPref::Http3Only
+                    );
+                    let allow_h2 = matches!(
+                        cfg.http_version,
+                        HttpVersionPref::Any | HttpVersionPref::Http2 | HttpVersionPref::Http2PriorKnowledge
+                    );
+                    altsvc.lookup(host, port, allow_h3, allow_h2, &failed_altsvc)
+                } else {
+                    None
+                };
+
+                let (effective_cfg_cow, alt_used): (std::borrow::Cow<'_, OperationConfig>, Option<(String, String, u16)>) =
+                    if let Some(entry) = alt_entry_opt {
+                        let mut c = cfg.clone();
+                        let src_host = current_url.host_str().unwrap_or("").trim_matches(['[', ']']);
+                        let src_port = current_url.port_or_known_default().unwrap_or(443);
+                        if !entry.dst_host.eq_ignore_ascii_case(src_host) || entry.dst_port != src_port {
+                            c.connect_to.insert(
+                                0,
+                                crate::types::ConnectToEntry {
+                                    source_host: src_host.to_string(),
+                                    source_port: Some(src_port),
+                                    target_host: entry.dst_host.clone(),
+                                    target_port: Some(entry.dst_port),
+                                },
+                            );
+                        }
+                        if entry.dst_alpn.eq_ignore_ascii_case("h3") {
+                            c.http_version = HttpVersionPref::Http3Only;
+                        } else if entry.dst_alpn.eq_ignore_ascii_case("h2")
+                            && c.http_version == HttpVersionPref::Any
+                        {
+                            c.http_version = HttpVersionPref::Http2;
+                        }
+                        tracer.info(
+                            xfer_id,
+                            conn_id,
+                            &format!(
+                                "Alt-Svc upgrading {}:{} to {} via {}:{}",
+                                src_host, src_port, entry.dst_alpn, entry.dst_host, entry.dst_port
+                            ),
+                        );
+                        let key = (entry.dst_alpn, entry.dst_host, entry.dst_port);
+                        (std::borrow::Cow::Owned(c), Some(key))
+                    } else {
+                        (std::borrow::Cow::Borrowed(cfg), None)
+                    };
+
                 let mut delivery_ctx = DeliveryCtx {
                     sink: sink.as_deref_mut(),
                     prior_raw_headers: &all_raw_headers,
@@ -493,12 +553,12 @@ async fn execute_http_once<'s, 'obj: 's>(
                     delivered_bytes: 0,
                 };
 
-                let single_fut = send_single_http_request(
+                let single_res = send_single_http_request_timed(
                     &current_url,
                     &method,
                     &headers,
                     &body_payload,
-                    cfg,
+                    effective_cfg_cow.as_ref(),
                     pool,
                     auth_scope,
                     &mut pinned_h1,
@@ -506,24 +566,41 @@ async fn execute_http_once<'s, 'obj: 's>(
                     tracer,
                     progress,
                     &mut stats,
-                );
+                    cfg.max_time,
+                    total_start,
+                )
+                .await;
 
-                let (resp, returned_h1) = match cfg.max_time {
-                    Some(max_t) => {
-                        let rem = max_t.saturating_sub(total_start.elapsed());
-                        if rem.is_zero() {
-                            return Err(RcurlError::new(
-                                CurlCode::OperationTimedout,
-                                "Operation timed out",
-                            ));
-                        }
-                        tokio::time::timeout(rem, single_fut)
-                            .await
-                            .map_err(|_| {
-                                RcurlError::new(CurlCode::OperationTimedout, "Operation timed out")
-                            })??
+                let (resp, returned_h1) = match single_res {
+                    Ok(ok) => ok,
+                    Err(e) if alt_used.is_some() && delivery_ctx.delivered_bytes == 0 => {
+                        let key = alt_used.unwrap();
+                        tracer.info(
+                            xfer_id,
+                            conn_id,
+                            &format!("Alt-Svc target {}:{} failed ({}), falling back to origin", key.1, key.2, e.message),
+                        );
+                        failed_altsvc.push(key);
+                        rewind_upload_if_needed(cfg, &body_payload)?;
+                        send_single_http_request_timed(
+                            &current_url,
+                            &method,
+                            &headers,
+                            &body_payload,
+                            cfg,
+                            pool,
+                            auth_scope,
+                            &mut pinned_h1,
+                            &mut delivery_ctx,
+                            tracer,
+                            progress,
+                            &mut stats,
+                            cfg.max_time,
+                            total_start,
+                        )
+                        .await?
                     }
-                    None => single_fut.await?,
+                    Err(e) => return Err(e),
                 };
                 stats.size_delivered = delivery_ctx.delivered_bytes;
                 let returned_pool_key = build_pool_key(&current_url, proxy_cfg_now.as_ref(), cfg, auth_scope);
@@ -656,7 +733,11 @@ async fn execute_http_once<'s, 'obj: 's>(
                 && cfg.alt_svc_file.is_some()
                 && let Some(host) = current_url.host_str()
             {
-                let alpn = if stats.http_version == "2" { "h2" } else { "http/1.1" };
+                let alpn = match stats.http_version.as_str() {
+                    "3" => "h3",
+                    "2" => "h2",
+                    _ => "http/1.1",
+                };
                 let port = current_url.port_or_known_default().unwrap_or(80);
                 altsvc.parse_header(alpn, host, port, &h.value);
             }
@@ -1416,6 +1497,15 @@ fn build_request_headers(
             body_known_len.unwrap_or(0).to_string(),
         ));
     }
+    let auto_expect_100 = !body_is_empty
+        && cfg.http_version != HttpVersionPref::Http10
+        && !cfg.expect100_timeout.is_zero()
+        && !cfg.keep_sending_on_error
+        && matches!(method, "POST" | "PUT")
+        && (body_known_len.is_none() || body_known_len.is_some_and(|l| l > STREAM_UPLOAD_THRESHOLD));
+    if auto_expect_100 {
+        headers.push(("Expect".to_string(), "100-continue".to_string()));
+    }
     if let Some(range) = &cfg.range {
         let val = if range.contains('=') {
             range.clone()
@@ -1692,6 +1782,44 @@ enum H1AttemptErr {
 impl From<RcurlError> for H1AttemptErr {
     fn from(e: RcurlError) -> Self {
         Self::Fatal(e)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_single_http_request_timed<'a, 'h, 'obj>(
+    url: &Url,
+    method: &str,
+    headers: &[(String, String)],
+    body: &BodyPayload,
+    cfg: &OperationConfig,
+    pool: &HttpConnPool,
+    auth_scope: &str,
+    pinned_h1: &mut Option<PooledH1Conn>,
+    delivery: &mut DeliveryCtx<'a, 'h, 'obj>,
+    tracer: &Tracer,
+    progress: &mut ProgressReporter,
+    stats: &mut TransferStats,
+    max_time: Option<Duration>,
+    total_start: Instant,
+) -> Result<(HttpResponse, Option<PooledH1Conn>)> {
+    let fut = send_single_http_request(
+        url, method, headers, body, cfg, pool, auth_scope, pinned_h1, delivery, tracer, progress,
+        stats,
+    );
+    match max_time {
+        Some(max_t) => {
+            let rem = max_t.saturating_sub(total_start.elapsed());
+            if rem.is_zero() {
+                return Err(RcurlError::new(
+                    CurlCode::OperationTimedout,
+                    "Operation timed out",
+                ));
+            }
+            tokio::time::timeout(rem, fut)
+                .await
+                .map_err(|_| RcurlError::new(CurlCode::OperationTimedout, "Operation timed out"))?
+        }
+        None => fut.await,
     }
 }
 

@@ -1,6 +1,9 @@
 use crate::cookie::now_unix;
 use crate::error::{CurlCode, RcurlError, Result};
-use crate::util::{format_compact_timestamp, parse_compact_timestamp, write_file_with_parents};
+use crate::util::{
+    format_compact_timestamp, normalize_domain_ascii, parse_compact_timestamp,
+    write_file_with_parents,
+};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
@@ -42,7 +45,7 @@ impl HstsCache {
                 None => continue,
             };
             let include_subdomains = raw_host.starts_with('.');
-            let host = raw_host.trim_start_matches('.').to_ascii_lowercase();
+            let host = normalize_domain_ascii(raw_host.trim_start_matches('.'));
             let rest = rest.trim().trim_matches('"');
             let expires = if rest.eq_ignore_ascii_case("unlimited") {
                 None
@@ -87,7 +90,7 @@ impl HstsCache {
     }
 
     pub fn parse_header(&mut self, host: &str, header: &str) {
-        let host_lower = host.to_ascii_lowercase();
+        let host_lower = normalize_domain_ascii(host);
         if host_lower.parse::<IpAddr>().is_ok() {
             return;
         }
@@ -125,7 +128,7 @@ impl HstsCache {
         let Some(host) = url.host_str() else {
             return false;
         };
-        let host_lower = host.to_ascii_lowercase();
+        let host_lower = normalize_domain_ascii(host);
         if host_lower.parse::<IpAddr>().is_ok() {
             return false;
         }

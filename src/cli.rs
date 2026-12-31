@@ -1216,16 +1216,21 @@ fn apply_option(
                 .get_or_insert_with(Default::default)
                 .auth_preference = AuthPreference::Negotiate;
         }
-        "--proxy-http3" => {
-            if flag_val {
-                return Err(RcurlError::new(
-                    CurlCode::NotBuiltIn,
-                    "HTTP/3 proxy requires QUIC proxy support",
-                ));
-            }
-        }
+        "--proxy-http3" => state.current_op().proxy_http3 = flag_val,
         "--proxy-ssl-allow-beast" => state.current_op().proxy_ssl_allow_beast = flag_val,
-        "--proxy-ssl-auto-client-cert" => state.current_op().proxy_ssl_auto_client_cert = flag_val,
+        "--proxy-ssl-auto-client-cert" => {
+            let op = state.current_op();
+            op.proxy_ssl_auto_client_cert = flag_val;
+            op.proxy.get_or_insert_with(Default::default).tls.auto_client_cert = flag_val;
+        }
+        "--proxy-ssl-revoke-best-effort" => {
+            state
+                .current_op()
+                .proxy
+                .get_or_insert_with(Default::default)
+                .tls
+                .revoke_best_effort = flag_val;
+        }
         "--proxy-service-name" => {
             let v = need_param(raw_opt, queue)?;
             state.current_op().proxy_service_name = Some(v);
@@ -1243,7 +1248,8 @@ fn apply_option(
             state.current_op().proxy_tls_password = Some(v);
         }
         "--socks5-basic" => state.current_op().socks5_basic = flag_val,
-        "--socks5-gssapi" | "--socks5-gssapi-nec" => {}
+        "--socks5-gssapi" => state.current_op().socks5_gssapi = flag_val,
+        "--socks5-gssapi-nec" => state.current_op().socks5_gssapi_nec = flag_val,
         "--delegation" => {
             let v = need_param(raw_opt, queue)?;
             state.current_op().delegation = Some(v);
@@ -1456,7 +1462,7 @@ fn apply_option(
         }
         "--socks5-gssapi-service" => {
             let v = need_param(raw_opt, queue)?;
-            state.current_op().service_name = Some(v);
+            state.current_op().proxy_service_name = Some(v);
         }
         "--stderr" => {
             let p = need_param(raw_opt, queue)?;
@@ -1498,6 +1504,17 @@ fn merge_proxy(existing: Option<crate::types::ProxyConfig>, mut new_p: crate::ty
         new_p.tls.disable_verify_host |= old.tls.disable_verify_host;
         new_p.tls.ssl_no_revoke |= old.tls.ssl_no_revoke;
         new_p.tls.revoke_best_effort |= old.tls.revoke_best_effort;
+        new_p.tls.auto_client_cert |= old.tls.auto_client_cert;
+        new_p.tls.cert_status |= old.tls.cert_status;
+        if new_p.tls.cert_type.is_none() {
+            new_p.tls.cert_type = old.tls.cert_type;
+        }
+        if new_p.tls.key_type.is_none() {
+            new_p.tls.key_type = old.tls.key_type;
+        }
+        if new_p.tls.ech.is_none() {
+            new_p.tls.ech = old.tls.ech;
+        }
         if new_p.tls.ca_cache_timeout.is_none() {
             new_p.tls.ca_cache_timeout = old.tls.ca_cache_timeout;
         }
@@ -1680,10 +1697,10 @@ fn parse_resolve_entry(raw: &str) -> Result<ResolveEntry> {
         (false, raw)
     };
     let mut it = spec.splitn(3, ':');
-    let host = it
-        .next()
-        .ok_or_else(|| RcurlError::new(CurlCode::BadFunctionArgument, "invalid --resolve format"))?
-        .to_string();
+    let host = crate::util::normalize_domain_ascii(
+        it.next()
+            .ok_or_else(|| RcurlError::new(CurlCode::BadFunctionArgument, "invalid --resolve format"))?,
+    );
     let port_str = it
         .next()
         .ok_or_else(|| RcurlError::new(CurlCode::BadFunctionArgument, "invalid --resolve port"))?;
@@ -1734,8 +1751,13 @@ pub(crate) fn parse_connect_to_entry(raw: &str) -> Result<ConnectToEntry> {
             RcurlError::new(CurlCode::BadFunctionArgument, "invalid --connect-to target port")
         })?)
     };
+    let source_host = if parts[0].is_empty() || parts[0] == "*" {
+        parts[0].to_string()
+    } else {
+        crate::util::normalize_domain_ascii(parts[0])
+    };
     Ok(ConnectToEntry {
-        source_host: parts[0].to_string(),
+        source_host,
         source_port,
         target_host: parts[2].to_string(),
         target_port,
@@ -1764,7 +1786,7 @@ fn parse_port_range(raw: &str) -> Result<(u16, u16)> {
 
 fn render_version() -> String {
     format!(
-        "rcurl {} ({}) {}\nProtocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns ldap ldaps mqtt mqtts pop3 pop3s rtsp rtsps scp sftp smtp smtps telnet tftp ws wss\nFeatures: alt-svc AsynchDNS DoH HSTS HTTP2 HTTP3 HTTPS-proxy IPv6 Largefile libz brotli zstd NTLM SPNEGO SSL threadsafe UnixSockets\n",
+        "rcurl {} ({}) {}\nProtocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns ldap ldaps mqtt mqtts pop3 pop3s rtsp rtsps scp sftp smtp smtps telnet tftp ws wss\nFeatures: alt-svc AsynchDNS DoH HSTS HTTP2 HTTP3 HTTPS-proxy IDN IPv6 Largefile libz brotli zstd NTLM PSL SPNEGO SSL threadsafe UnixSockets\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH,
         format_crypto_provider_info(),
@@ -1802,6 +1824,7 @@ TLS options:\n \
       --cert-status          Verify server certificate status (OCSP)\n \
       --ssl-no-revoke        Disable CRL revocation checks\n \
       --ssl-revoke-best-effort Ignore missing CRL/OCSP distribution points\n \
+      --ssl-auto-client-cert Auto-select client cert from OS keychain (macOS)\n \
       --tlsv1.2 / --tlsv1.3  Minimum TLS version\n \
       --ech <config>         Encrypted Client Hello configuration\n";
     let ftp_help = "\
@@ -1838,6 +1861,8 @@ Proxy options:\n \
   -p, --proxytunnel          Tunnel via HTTP CONNECT\n \
   -U, --proxy-user <u:p>     Proxy username and password\n \
       --proxy-anyauth / --proxy-basic / --proxy-digest / --proxy-ntlm / --proxy-negotiate\n \
+      --proxy-http2 / --proxy-http3  Use HTTP/2 or HTTP/3 CONNECT tunneling\n \
+      --socks5-gssapi / --socks5-gssapi-nec / --socks5-gssapi-service <name>\n \
       --proxy-insecure / --proxy-cacert / --proxy-capath / --proxy-cert / --proxy-key\n";
     let auth_help = "\
 Authentication options:\n \
@@ -1938,7 +1963,40 @@ Help categories:\n \
 
 fn render_manual() -> String {
     format!(
-        "rcurl(1) Manual\n\nNAME\n    rcurl - transfer a URL (pure-Rust curl implementation)\n\n{}\n",
-        render_help(None)
+        "\
+RCURL(1)                         User Commands                         RCURL(1)
+
+NAME
+    rcurl - transfer a URL (pure-Rust curl-compatible client)
+
+SYNOPSIS
+    rcurl [options...] <url>
+
+DESCRIPTION
+    rcurl transfers data from or to a server using 28 URL schemes:
+    dict, file, ftp, ftps, gopher, gophers, http, https, imap, imaps, ipfs,
+    ipns, ldap, ldaps, mqtt, mqtts, pop3, pop3s, rtsp, rtsps, scp, sftp,
+    smtp, smtps, telnet, tftp, ws, and wss.
+
+OPTIONS
+{}
+
+ENVIRONMENT
+    http_proxy, https_proxy, all_proxy, no_proxy (and uppercase variants)
+    CURL_HOME / HOME       Directory searched for .curlrc and .netrc
+    SSLKEYLOGFILE          Path to export TLS key log secrets (NSS format)
+    IPFS_GATEWAY/IPFS_PATH Gateway URL or directory for ipfs:// / ipns://
+    SSH_AUTH_SOCK          Unix socket for SSH agent authentication
+
+FILES
+    ~/.curlrc              Default per-user configuration file (-q disables)
+    ~/.netrc               Default authentication credentials file (-n enables)
+
+EXIT STATUS
+    0    Success
+    2    Invalid CLI usage or syntax error
+    1-101 Standard libcurl CURLE_* exit codes for transfer failures
+",
+        render_help(Some("all"))
     )
 }

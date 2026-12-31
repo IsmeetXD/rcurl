@@ -228,6 +228,7 @@ async fn resolve_udp_dns(
 }
 
 pub fn build_dns_query(host: &str, qtype: u16, tx_id: u16) -> Vec<u8> {
+    let ascii_host = crate::util::normalize_domain_ascii(host);
     let mut pkt = Vec::with_capacity(64);
     pkt.extend_from_slice(&tx_id.to_be_bytes());
     pkt.extend_from_slice(&[0x01, 0x00]); // RD=1
@@ -236,7 +237,7 @@ pub fn build_dns_query(host: &str, qtype: u16, tx_id: u16) -> Vec<u8> {
     pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
     pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
 
-    for label in host.trim_end_matches('.').split('.') {
+    for label in ascii_host.trim_end_matches('.').split('.') {
         let lb = label.as_bytes();
         if !lb.is_empty() && lb.len() <= 63 {
             pkt.push(lb.len() as u8);

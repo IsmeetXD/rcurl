@@ -1,12 +1,13 @@
 use crate::auth::{basic_auth_header, lookup_netrc, parse_userpwd};
 use crate::cookie::CookieJar;
 use crate::error::{CurlCode, RcurlError, Result};
+use crate::http_pool::ResponseSink;
 use crate::net::connect_for_url;
 use crate::trace::Tracer;
 use crate::types::{HeaderItem, OperationConfig, TransferStats};
 use futures_util::{SinkExt, StreamExt};
 use std::io::Read;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio_tungstenite::client_async;
 use tungstenite::Message;
 use tungstenite::handshake::client::Request;
@@ -149,11 +150,29 @@ pub async fn execute_websocket(
     tracer: &Tracer,
     stats: &mut TransferStats,
 ) -> Result<WsResponse> {
+    execute_websocket_with_sink(url, cfg, cookies, None, false, tracer, stats).await
+}
+
+pub async fn execute_websocket_with_sink(
+    url: &Url,
+    cfg: &OperationConfig,
+    cookies: &CookieJar,
+    mut sink: Option<&mut dyn ResponseSink>,
+    interactive_stdin: bool,
+    tracer: &Tracer,
+    stats: &mut TransferStats,
+) -> Result<WsResponse> {
     let start = Instant::now();
     let (mut ws, status_code, headers, raw_headers) =
         connect_websocket(url, cfg, cookies, tracer, stats).await?;
 
-    if let Some(payload) = collect_ws_send_payload(cfg)? {
+    if let Some(s) = sink.as_deref_mut() {
+        s.on_final_headers(status_code, &raw_headers, &headers, &stats.effective_url, stats)?;
+    }
+
+    let one_shot_payload = collect_ws_send_payload(cfg)?;
+    let has_one_shot = one_shot_payload.is_some();
+    if let Some(payload) = one_shot_payload {
         let text = String::from_utf8(payload);
         let msg = match text {
             Ok(s) => {
@@ -171,52 +190,113 @@ pub async fn execute_websocket(
             .map_err(|e| RcurlError::new(CurlCode::SendError, format!("WS send error: {e}")))?;
     }
 
+    let mut stdin_rx = if interactive_stdin && !has_one_shot {
+        Some(spawn_stdin_reader())
+    } else {
+        None
+    };
+    let mut stdin_closed = stdin_rx.is_none();
+
     let mut received = Vec::new();
-    let max_wait = cfg.max_time.unwrap_or(Duration::from_secs(5));
-    let deadline = tokio::time::Instant::now() + max_wait;
+    let deadline = cfg.max_time.map(|d| tokio::time::Instant::now() + d);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(remaining, ws.next()).await {
-            Ok(Some(Ok(msg))) => match msg {
-                Message::Text(t) => {
-                    received.extend_from_slice(t.as_bytes());
-                    if cfg.ws_send.is_some() || !cfg.data_parts.is_empty() {
-                        // In request/reply CLI use, close gracefully after receiving reply if idle briefly
-                        let _ = ws.close(None).await;
-                        break;
-                    }
-                }
-                Message::Binary(b) => {
-                    received.extend_from_slice(&b);
-                    if cfg.ws_send.is_some() || !cfg.data_parts.is_empty() {
-                        let _ = ws.close(None).await;
-                        break;
-                    }
-                }
-                Message::Ping(p) => {
-                    let _ = ws.send(Message::Pong(p)).await;
-                }
-                Message::Pong(_) => {}
-                Message::Close(_) => break,
-                Message::Frame(_) => {}
-            },
-            Ok(Some(Err(e))) => {
-                return Err(RcurlError::new(CurlCode::RecvError, format!("WS recv error: {e}")));
+        let sleep_fut = async {
+            if let Some(dl) = deadline {
+                tokio::time::sleep_until(dl).await;
+            } else {
+                std::future::pending::<()>().await;
             }
-            Ok(None) => break,
-            Err(_) => {
+        };
+        tokio::select! {
+            _ = &mut ctrl_c => {
                 let _ = ws.close(None).await;
                 break;
+            }
+            _ = sleep_fut => {
+                let _ = ws.close(None).await;
+                break;
+            }
+            in_opt = async {
+                match stdin_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if !stdin_closed => {
+                match in_opt {
+                    Some(bytes) if !bytes.is_empty() => {
+                        let msg = match String::from_utf8(bytes) {
+                            Ok(s) => {
+                                stats.size_upload += s.len() as u64;
+                                Message::Text(s.into())
+                            }
+                            Err(e) => {
+                                let b = e.into_bytes();
+                                stats.size_upload += b.len() as u64;
+                                Message::Binary(b.into())
+                            }
+                        };
+                        ws.send(msg)
+                            .await
+                            .map_err(|e| RcurlError::new(CurlCode::SendError, format!("WS send error: {e}")))?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        stdin_closed = true;
+                    }
+                }
+            }
+            frame_res = ws.next() => {
+                match frame_res {
+                    Some(Ok(msg)) => match msg {
+                        Message::Text(t) => {
+                            let b = t.as_bytes();
+                            stats.size_download += b.len() as u64;
+                            stats.size_delivered += b.len() as u64;
+                            if let Some(s) = sink.as_deref_mut() {
+                                s.write_body(b, true)?;
+                            } else {
+                                received.extend_from_slice(b);
+                            }
+                            if cfg.ws_send.is_some() || !cfg.data_parts.is_empty() {
+                                let _ = ws.close(None).await;
+                                break;
+                            }
+                        }
+                        Message::Binary(b) => {
+                            stats.size_download += b.len() as u64;
+                            stats.size_delivered += b.len() as u64;
+                            if let Some(s) = sink.as_deref_mut() {
+                                s.write_body(&b, true)?;
+                            } else {
+                                received.extend_from_slice(&b);
+                            }
+                            if cfg.ws_send.is_some() || !cfg.data_parts.is_empty() {
+                                let _ = ws.close(None).await;
+                                break;
+                            }
+                        }
+                        Message::Ping(p) => {
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        Message::Pong(_) => {}
+                        Message::Close(_) => break,
+                        Message::Frame(_) => {}
+                    },
+                    Some(Err(e)) => {
+                        return Err(RcurlError::new(CurlCode::RecvError, format!("WS recv error: {e}")));
+                    }
+                    None => break,
+                }
             }
         }
     }
 
-    stats.size_download = received.len() as u64;
-    stats.size_delivered = received.len() as u64;
+    if let Some(s) = sink {
+        s.finish(None, &stats.effective_url)?;
+    }
     stats.time_total = start.elapsed();
 
     Ok(WsResponse {
@@ -225,6 +305,25 @@ pub async fn execute_websocket(
         raw_headers,
         body: received,
     })
+}
+
+pub(crate) fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
 }
 
 fn collect_ws_send_payload(cfg: &OperationConfig) -> Result<Option<Vec<u8>>> {

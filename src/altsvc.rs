@@ -1,6 +1,9 @@
 use crate::cookie::now_unix;
 use crate::error::{CurlCode, RcurlError, Result};
-use crate::util::{format_compact_timestamp, parse_compact_timestamp, write_file_with_parents};
+use crate::util::{
+    format_compact_timestamp, normalize_domain_ascii, parse_compact_timestamp,
+    write_file_with_parents,
+};
 use std::fs;
 use std::path::Path;
 
@@ -52,10 +55,10 @@ impl AltSvcCache {
             }
             cache.entries.push(AltSvcEntry {
                 src_alpn: parts[0].to_string(),
-                src_host: parts[1].to_ascii_lowercase(),
+                src_host: normalize_domain_ascii(parts[1]),
                 src_port,
                 dst_alpn: parts[3].to_string(),
-                dst_host: parts[4].to_ascii_lowercase(),
+                dst_host: normalize_domain_ascii(parts[4]),
                 dst_port,
                 expires,
             });
@@ -65,7 +68,7 @@ impl AltSvcCache {
 
     pub fn parse_header(&mut self, src_alpn: &str, src_host: &str, src_port: u16, header: &str) {
         let trimmed = header.trim();
-        let host_lower = src_host.to_ascii_lowercase();
+        let host_lower = normalize_domain_ascii(src_host);
         if trimmed.eq_ignore_ascii_case("clear") {
             self.entries
                 .retain(|e| !(e.src_host == host_lower && e.src_port == src_port));
@@ -82,7 +85,7 @@ impl AltSvcCache {
                     if h.is_empty() {
                         host_lower.clone()
                     } else {
-                        h.trim_matches(['[', ']']).to_ascii_lowercase()
+                        normalize_domain_ascii(h)
                     },
                     p,
                 ),
@@ -117,6 +120,38 @@ impl AltSvcCache {
             });
             self.entries.push(entry);
         }
+    }
+
+    /// Looks up the highest-priority unexpired alternative endpoint (`h3`, then `h2`) for `src_host:src_port`.
+    pub fn lookup(
+        &self,
+        src_host: &str,
+        src_port: u16,
+        allow_h3: bool,
+        allow_h2: bool,
+        failed: &[(String, String, u16)],
+    ) -> Option<AltSvcEntry> {
+        let host_lower = normalize_domain_ascii(src_host);
+        let now = now_unix();
+        let mut best_h2: Option<&AltSvcEntry> = None;
+        for e in &self.entries {
+            if e.expires <= now || e.src_host != host_lower || e.src_port != src_port {
+                continue;
+            }
+            if failed
+                .iter()
+                .any(|(a, h, p)| a == &e.dst_alpn && h == &e.dst_host && *p == e.dst_port)
+            {
+                continue;
+            }
+            if allow_h3 && e.dst_alpn.eq_ignore_ascii_case("h3") {
+                return Some(e.clone());
+            }
+            if allow_h2 && e.dst_alpn.eq_ignore_ascii_case("h2") && best_h2.is_none() {
+                best_h2 = Some(e);
+            }
+        }
+        best_h2.cloned()
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

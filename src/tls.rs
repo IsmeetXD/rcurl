@@ -4,7 +4,9 @@ use aws_lc_rs::signature as aws_sig;
 use base64::Engine;
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12Archive, Pkcs12ImportPolicy};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{EchConfig, EchGreaseConfig, EchMode, Resumption, WebPkiServerVerifier};
+use rustls::client::{
+    EchConfig, EchGreaseConfig, EchMode, ResolvesClientCert, Resumption, WebPkiServerVerifier,
+};
 use rustls::crypto::aws_lc_rs::hpke;
 use rustls::crypto::hpke::HpkePublicKey;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
@@ -13,9 +15,10 @@ use rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, EchConfigListBytes, PrivateKeyDer,
     PrivatePkcs8KeyDer, ServerName, UnixTime,
 };
+use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, KeyLogFile, RootCertStore, SignatureScheme,
-    SupportedCipherSuite,
+    ClientConfig, DigitallySignedStruct, KeyLogFile, RootCertStore, SignatureAlgorithm,
+    SignatureScheme, SupportedCipherSuite,
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -260,6 +263,7 @@ pub fn build_client_config(
             pinned_pubkey: tls.pinned_pubkey.clone(),
             expected_issuers,
             cert_status: tls.cert_status,
+            revoke_best_effort: tls.revoke_best_effort,
             disable_verify_host: tls.disable_verify_host,
             allowed_sigalgs,
             capture,
@@ -272,6 +276,9 @@ pub fn build_client_config(
         {
             let crls = load_crls_from_file(crl_path)?;
             wp_builder = wp_builder.with_crls(crls);
+            if tls.revoke_best_effort {
+                wp_builder = wp_builder.allow_unknown_revocation_status();
+            }
         }
         let webpki = wp_builder
             .build()
@@ -282,6 +289,7 @@ pub fn build_client_config(
             pinned_pubkey: tls.pinned_pubkey.clone(),
             expected_issuers,
             cert_status: tls.cert_status,
+            revoke_best_effort: tls.revoke_best_effort,
             disable_verify_host: tls.disable_verify_host,
             allowed_sigalgs,
             capture,
@@ -302,10 +310,39 @@ pub fn build_client_config(
             .with_client_auth_cert(cert_chain, key)
             .map_err(|e| RcurlError::new(CurlCode::SslCertProblem, format!("client cert error: {e}")))?
     } else if let Some(cert_path) = &tls.client_cert {
-        let (cert_chain, key) = load_client_identity(cert_path, tls)?;
-        cfg_builder
-            .with_client_auth_cert(cert_chain, key)
-            .map_err(|e| RcurlError::new(CurlCode::SslCertProblem, format!("client cert error: {e}")))?
+        #[cfg(target_os = "macos")]
+        {
+            if is_keychain_cert_spec(cert_path, tls) {
+                let spec = cert_path.to_string_lossy();
+                let ck = load_macos_keychain_identity(&spec)?;
+                cfg_builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(ck)))
+            } else {
+                let (cert_chain, key) = load_client_identity(cert_path, tls)?;
+                cfg_builder
+                    .with_client_auth_cert(cert_chain, key)
+                    .map_err(|e| {
+                        RcurlError::new(CurlCode::SslCertProblem, format!("client cert error: {e}"))
+                    })?
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (cert_chain, key) = load_client_identity(cert_path, tls)?;
+            cfg_builder
+                .with_client_auth_cert(cert_chain, key)
+                .map_err(|e| {
+                    RcurlError::new(CurlCode::SslCertProblem, format!("client cert error: {e}"))
+                })?
+        }
+    } else if tls.auto_client_cert {
+        #[cfg(target_os = "macos")]
+        {
+            cfg_builder.with_client_cert_resolver(Arc::new(KeychainAutoResolver))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            cfg_builder.with_no_client_auth()
+        }
     } else {
         cfg_builder.with_no_client_auth()
     };
@@ -330,7 +367,6 @@ pub fn build_client_config(
     if tls.early_data {
         config.enable_early_data = true;
     }
-    // `tls.auto_client_cert` is accepted for libcurl parity; rustls requires explicit client cert/key material.
 
     if std::env::var_os("SSLKEYLOGFILE").is_some() {
         config.key_log = Arc::new(KeyLogFile::new());
@@ -660,6 +696,270 @@ fn load_client_identity_bytes(
     Ok((certs, key))
 }
 
+/// Infers supported TLS `SignatureAlgorithm` and ordered `SignatureScheme`s from an X.509 cert's SPKI.
+pub fn infer_sig_schemes_for_cert(cert_der: &[u8]) -> Option<(SignatureAlgorithm, Vec<SignatureScheme>)> {
+    let fields = parse_cert_tbs_fields(cert_der)?;
+    let (_, alg_oid, alg_param) = extract_spki_key_bytes_and_alg(fields.spki_raw)?;
+    match alg_oid {
+        // rsaEncryption (1.2.840.113549.1.1.1) or id-RSASSA-PSS (1.2.840.113549.1.1.10)
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+        | [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a] => Some((
+            SignatureAlgorithm::RSA,
+            vec![
+                SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PSS_SHA384,
+                SignatureScheme::RSA_PSS_SHA512,
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA384,
+                SignatureScheme::RSA_PKCS1_SHA512,
+            ],
+        )),
+        // id-ecPublicKey (1.2.840.10045.2.1)
+        [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01] => {
+            let schemes = match alg_param {
+                // secp384r1: 1.3.132.0.34
+                Some([0x2b, 0x81, 0x04, 0x00, 0x22]) => vec![SignatureScheme::ECDSA_NISTP384_SHA384],
+                // secp521r1: 1.3.132.0.35
+                Some([0x2b, 0x81, 0x04, 0x00, 0x23]) => vec![SignatureScheme::ECDSA_NISTP521_SHA512],
+                // prime256v1: 1.2.840.10045.3.1.7 (or default EC)
+                _ => vec![SignatureScheme::ECDSA_NISTP256_SHA256],
+            };
+            Some((SignatureAlgorithm::ECDSA, schemes))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_keychain_cert_spec(cert_path: &Path, tls: &TlsConfig) -> bool {
+    if tls
+        .cert_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("KEYCHAIN") || t.eq_ignore_ascii_case("ENG"))
+    {
+        return true;
+    }
+    if cert_path.exists() || tls.client_key.is_some() || tls.client_key_blob.is_some() {
+        return false;
+    }
+    let s = cert_path.to_string_lossy();
+    let lower = s.to_ascii_lowercase();
+    !s.contains('/')
+        && !s.contains('\\')
+        && !lower.ends_with(".pem")
+        && !lower.ends_with(".der")
+        && !lower.ends_with(".p12")
+        && !lower.ends_with(".pfx")
+        && !lower.ends_with(".crt")
+}
+
+#[cfg(target_os = "macos")]
+fn map_scheme_to_seckey_algorithm(
+    scheme: SignatureScheme,
+) -> Option<security_framework::key::Algorithm> {
+    use security_framework::key::Algorithm;
+    match scheme {
+        SignatureScheme::RSA_PKCS1_SHA256 => Some(Algorithm::RSASignatureMessagePKCS1v15SHA256),
+        SignatureScheme::RSA_PKCS1_SHA384 => Some(Algorithm::RSASignatureMessagePKCS1v15SHA384),
+        SignatureScheme::RSA_PKCS1_SHA512 => Some(Algorithm::RSASignatureMessagePKCS1v15SHA512),
+        SignatureScheme::RSA_PSS_SHA256 => Some(Algorithm::RSASignatureMessagePSSSHA256),
+        SignatureScheme::RSA_PSS_SHA384 => Some(Algorithm::RSASignatureMessagePSSSHA384),
+        SignatureScheme::RSA_PSS_SHA512 => Some(Algorithm::RSASignatureMessagePSSSHA512),
+        SignatureScheme::ECDSA_NISTP256_SHA256 => Some(Algorithm::ECDSASignatureMessageX962SHA256),
+        SignatureScheme::ECDSA_NISTP384_SHA384 => Some(Algorithm::ECDSASignatureMessageX962SHA384),
+        SignatureScheme::ECDSA_NISTP521_SHA512 => Some(Algorithm::ECDSASignatureMessageX962SHA512),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct KeychainSigningKey {
+    key: security_framework::key::SecKey,
+    alg: SignatureAlgorithm,
+    schemes: Vec<SignatureScheme>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct KeychainSigner {
+    key: security_framework::key::SecKey,
+    scheme: SignatureScheme,
+}
+
+#[cfg(target_os = "macos")]
+impl SigningKey for KeychainSigningKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        for &scheme in &self.schemes {
+            if offered.contains(&scheme) && map_scheme_to_seckey_algorithm(scheme).is_some() {
+                return Some(Box::new(KeychainSigner {
+                    key: self.key.clone(),
+                    scheme,
+                }));
+            }
+        }
+        None
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.alg
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Signer for KeychainSigner {
+    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rustls::Error> {
+        let sec_alg = map_scheme_to_seckey_algorithm(self.scheme)
+            .ok_or_else(|| rustls::Error::General("unsupported Keychain scheme".to_string()))?;
+        self.key
+            .create_signature(sec_alg, message)
+            .map_err(|e| rustls::Error::General(format!("macOS Keychain signing failed: {e}")))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.scheme
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn identity_to_certified_key(
+    identity: &security_framework::identity::SecIdentity,
+) -> std::result::Result<(Arc<CertifiedKey>, security_framework::certificate::SecCertificate), String>
+{
+    let cert = identity
+        .certificate()
+        .map_err(|e| format!("SecIdentity certificate error: {e}"))?;
+    let priv_key = identity
+        .private_key()
+        .map_err(|e| format!("SecIdentity private key error: {e}"))?;
+    let der = cert.to_der();
+    let (alg, schemes) = infer_sig_schemes_for_cert(&der)
+        .ok_or_else(|| "unsupported Keychain certificate public key algorithm".to_string())?;
+    let key: Arc<dyn SigningKey> = Arc::new(KeychainSigningKey {
+        key: priv_key,
+        alg,
+        schemes,
+    });
+    let ck = Arc::new(CertifiedKey::new(vec![CertificateDer::from(der)], key));
+    Ok((ck, cert))
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos_keychain_identity(spec: &str) -> Result<Arc<CertifiedKey>> {
+    use security_framework::item::{ItemClass, ItemSearchOptions, Limit, Reference, SearchResult};
+
+    // Match explicit Keychain certificate label (`kSecAttrLabel`) into exact DER bytes,
+    // because macOS `SecItemCopyMatching` on `kSecClassIdentity` can ignore `kSecAttrLabel`.
+    let labeled_cert_ders: Vec<Vec<u8>> = ItemSearchOptions::new()
+        .class(ItemClass::certificate())
+        .label(spec)
+        .skip_authenticated_items(true)
+        .load_refs(true)
+        .limit(Limit::All)
+        .search()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| match item {
+            SearchResult::Ref(Reference::Certificate(c)) => Some(c.to_der()),
+            _ => None,
+        })
+        .collect();
+
+    let results = ItemSearchOptions::new()
+        .class(ItemClass::identity())
+        .load_refs(true)
+        .limit(Limit::All)
+        .search()
+        .map_err(|e| {
+            RcurlError::new(
+                CurlCode::SslCertProblem,
+                format!("macOS Keychain search failed for '{spec}': {e}"),
+            )
+        })?;
+    let spec_lower = spec.to_ascii_lowercase();
+    for item in results {
+        if let SearchResult::Ref(Reference::Identity(id)) = item
+            && let Ok((ck, cert)) = identity_to_certified_key(&id)
+        {
+            let cert_der = cert.to_der();
+            let summary = cert.subject_summary();
+            if labeled_cert_ders.iter().any(|d| d == &cert_der)
+                || summary == spec
+                || summary.to_ascii_lowercase().contains(&spec_lower)
+            {
+                return Ok(ck);
+            }
+        }
+    }
+
+    Err(RcurlError::new(
+        CurlCode::SslCertProblem,
+        format!("client certificate '{spec}' not found as file or macOS Keychain identity"),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct KeychainAutoResolver;
+
+#[cfg(target_os = "macos")]
+impl ResolvesClientCert for KeychainAutoResolver {
+    fn resolve(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        use security_framework::item::{ItemClass, ItemSearchOptions, Limit, Reference, SearchResult};
+
+        let results = ItemSearchOptions::new()
+            .class(ItemClass::identity())
+            .skip_authenticated_items(true)
+            .load_refs(true)
+            .limit(Limit::All)
+            .search()
+            .ok()?;
+
+        for item in results {
+            let SearchResult::Ref(Reference::Identity(id)) = item else {
+                continue;
+            };
+            let Ok((ck, cert)) = identity_to_certified_key(&id) else {
+                continue;
+            };
+            if ck.key.choose_scheme(sigschemes).is_none() {
+                continue;
+            }
+            if root_hint_subjects.is_empty() {
+                return Some(ck);
+            }
+            let norm_issuer = cert.issuer();
+            let raw_issuer = ck
+                .cert
+                .first()
+                .and_then(|c| parse_cert_tbs_fields(c.as_ref()))
+                .map(|f| f.issuer_raw);
+            let matches_hint = root_hint_subjects.iter().any(|hint| {
+                norm_issuer.as_slice() == *hint
+                    || raw_issuer.is_some_and(|raw| raw == *hint)
+            });
+            if matches_hint {
+                return Some(ck);
+            }
+        }
+        None
+    }
+
+    fn has_certs(&self) -> bool {
+        use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
+        ItemSearchOptions::new()
+            .class(ItemClass::identity())
+            .skip_authenticated_items(true)
+            .limit(Limit::Max(1))
+            .search()
+            .is_ok_and(|items| !items.is_empty())
+    }
+}
+
 pub fn dump_embedded_ca_pem() -> String {
     let native = rustls_native_certs::load_native_certs();
     let mut out = String::new();
@@ -687,6 +987,7 @@ struct InsecureOrPinnedVerifier {
     pinned_pubkey: Option<String>,
     expected_issuers: Option<Vec<Vec<u8>>>,
     cert_status: bool,
+    revoke_best_effort: bool,
     disable_verify_host: bool,
     allowed_sigalgs: Option<Vec<SignatureScheme>>,
     capture: Arc<Mutex<TlsCapture>>,
@@ -819,22 +1120,25 @@ impl ServerCertVerifier for InsecureOrPinnedVerifier {
 
         if self.cert_status {
             if ocsp_response.is_empty() {
-                if let Ok(mut guard) = self.capture.lock() {
-                    guard.verify_result = 1;
-                    guard.ocsp_failed = true;
-                    guard.certs = certs_info;
+                if !self.revoke_best_effort {
+                    if let Ok(mut guard) = self.capture.lock() {
+                        guard.verify_result = 1;
+                        guard.ocsp_failed = true;
+                        guard.certs = certs_info;
+                    }
+                    return Err(rustls::Error::General(
+                        "OCSP stapling response required (--cert-status) but none received"
+                            .to_string(),
+                    ));
                 }
-                return Err(rustls::Error::General(
-                    "OCSP stapling response required (--cert-status) but none received".to_string(),
-                ));
-            }
-            if let Err(reason) = verify_ocsp_for_cert(
+            } else if let Err(reason) = verify_ocsp_for_cert(
                 ocsp_response,
                 end_entity.as_ref(),
                 intermediates,
                 &self.roots,
                 now.as_secs(),
-            ) {
+            ) && (!self.revoke_best_effort || reason.contains("REVOKED"))
+            {
                 if let Ok(mut guard) = self.capture.lock() {
                     guard.verify_result = 1;
                     guard.ocsp_failed = true;

@@ -7,7 +7,7 @@ use crate::net::{apply_connect_to, resolve_host_addrs_ex, shuffle_addrs_if_neede
 use crate::progress::ProgressReporter;
 use crate::tls::{TlsCapture, build_client_config};
 use crate::trace::Tracer;
-use crate::types::{HeaderItem, OperationConfig, TlsVersionPref, TransferStats};
+use crate::types::{HeaderItem, OperationConfig, TlsConfig, TlsVersionPref, TransferStats};
 use bytes::{Buf, Bytes};
 use futures_util::future;
 use http::header::{HeaderName, HeaderValue};
@@ -77,7 +77,50 @@ pub async fn connect_http3(
         .await?
     };
     let t_namelookup = overall_start.elapsed();
-    let mut h3_tls = cfg.tls.clone();
+    let eff_tls = cfg.effective_tls();
+    let (endpoint, conn, target_addr, tls_capture) = connect_quic_addrs(
+        &addrs,
+        &orig_host,
+        &eff_tls,
+        cfg.connect_timeout,
+        tracer,
+        xfer_id,
+        conn_id,
+        false,
+    )
+    .await?;
+    let t_appconnect = overall_start.elapsed();
+    let local_addr = endpoint.local_addr().unwrap_or(target_addr);
+
+    Ok(Http3Conn {
+        conn,
+        overall_start,
+        target_addr,
+        local_addr,
+        t_namelookup,
+        t_appconnect,
+        tls_capture,
+    })
+}
+
+/// Connects to the first reachable QUIC/HTTP/3 address using TLS 1.3 and `h3` ALPN.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_quic_addrs(
+    addrs: &[SocketAddr],
+    sni_host: &str,
+    base_tls: &TlsConfig,
+    connect_timeout: Duration,
+    tracer: &Tracer,
+    xfer_id: u64,
+    conn_id: u64,
+    is_proxy: bool,
+) -> Result<(
+    quinn::Endpoint,
+    quinn::Connection,
+    SocketAddr,
+    Arc<Mutex<TlsCapture>>,
+)> {
+    let mut h3_tls = base_tls.clone();
     h3_tls.min_version = TlsVersionPref::Tls13;
     h3_tls.max_version = TlsVersionPref::Tls13;
     let tls_capture = Arc::new(Mutex::new(TlsCapture::default()));
@@ -91,15 +134,17 @@ pub async fn connect_http3(
     let client_cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
 
     let mut last_err: Option<RcurlError> = None;
-    let mut connected_pair: Option<(quinn::Endpoint, quinn::Connection, SocketAddr)> = None;
-    for target_addr in addrs {
+    for &target_addr in addrs {
         if let Ok(mut g) = tls_capture.lock() {
             *g = TlsCapture::default();
         }
         tracer.info(
             xfer_id,
             conn_id,
-            &format!("Trying HTTP/3 (QUIC) {target_addr}..."),
+            &format!(
+                "Trying HTTP/3 (QUIC){} {target_addr}...",
+                if is_proxy { " proxy" } else { "" }
+            ),
         );
 
         let bind_addr = if target_addr.is_ipv6() {
@@ -111,7 +156,7 @@ pub async fn connect_http3(
             Ok(ep) => ep,
             Err(e) => {
                 last_err = Some(RcurlError::new(
-                    CurlCode::CouldntConnect,
+                    if is_proxy { CurlCode::Proxy } else { CurlCode::CouldntConnect },
                     format!("QUIC UDP bind failed: {e}"),
                 ));
                 continue;
@@ -119,22 +164,19 @@ pub async fn connect_http3(
         };
         endpoint.set_default_client_config(client_cfg.clone());
 
-        let connecting = match endpoint.connect(target_addr, &orig_host) {
+        let connecting = match endpoint.connect(target_addr, sni_host) {
             Ok(c) => c,
             Err(e) => {
                 last_err = Some(RcurlError::new(
-                    CurlCode::CouldntConnect,
+                    if is_proxy { CurlCode::Proxy } else { CurlCode::CouldntConnect },
                     format!("QUIC connect error: {e}"),
                 ));
                 continue;
             }
         };
 
-        match tokio::time::timeout(cfg.connect_timeout, connecting).await {
-            Ok(Ok(conn)) => {
-                connected_pair = Some((endpoint, conn, target_addr));
-                break;
-            }
+        match tokio::time::timeout(connect_timeout, connecting).await {
+            Ok(Ok(conn)) => return Ok((endpoint, conn, target_addr, tls_capture)),
             Ok(Err(e)) => {
                 let (pin_failed, ocsp_failed, issuer_failed) = tls_capture
                     .lock()
@@ -160,12 +202,12 @@ pub async fn connect_http3(
                 }
                 if e.to_string().contains("certificate") || e.to_string().contains("UnknownIssuer") {
                     return Err(RcurlError::new(
-                        CurlCode::PeerFailedVerification,
+                        if is_proxy { CurlCode::Proxy } else { CurlCode::PeerFailedVerification },
                         format!("QUIC certificate error: {e}"),
                     ));
                 }
                 last_err = Some(RcurlError::new(
-                    CurlCode::QuicConnectError,
+                    if is_proxy { CurlCode::Proxy } else { CurlCode::QuicConnectError },
                     format!("QUIC connect failed: {e}"),
                 ));
             }
@@ -178,23 +220,12 @@ pub async fn connect_http3(
         }
     }
 
-    let (endpoint, conn, target_addr) = connected_pair.ok_or_else(|| {
-        last_err.unwrap_or_else(|| {
-            RcurlError::new(CurlCode::QuicConnectError, "QUIC connect failed")
-        })
-    })?;
-    let t_appconnect = overall_start.elapsed();
-    let local_addr = endpoint.local_addr().unwrap_or(target_addr);
-
-    Ok(Http3Conn {
-        conn,
-        overall_start,
-        target_addr,
-        local_addr,
-        t_namelookup,
-        t_appconnect,
-        tls_capture,
-    })
+    Err(last_err.unwrap_or_else(|| {
+        RcurlError::new(
+            if is_proxy { CurlCode::Proxy } else { CurlCode::QuicConnectError },
+            "QUIC connect failed",
+        )
+    }))
 }
 
 /// Sends an HTTP/3 request over an established QUIC connection, optionally streaming body chunks.

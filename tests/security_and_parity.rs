@@ -1,12 +1,17 @@
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 use base64::Engine;
+use bytes::Buf;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use hmac::{Hmac, Mac};
 use http::{Response, StatusCode};
 use md5::{Digest as _, Md5};
-use rcgen::{CertificateParams, KeyPair as RcgenKeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType, IsCa,
+    KeyIdMethod, KeyPair as RcgenKeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams,
+    SerialNumber, date_time_ymd,
+};
 use rcurl::cli::{CliAction, parse_cli_args};
 use rcurl::cookie::CookieJar;
 use rcurl::error::CurlCode;
@@ -21,7 +26,9 @@ use rcurl::ffi::{
     curl_multi_waitfds, curl_multi_wakeup, curl_pushheader_byname, curl_pushheader_bynum,
     curl_slist_append, curl_slist_free_all,
 };
+use rcurl::gssapi::GssSession;
 use rcurl::mime::build_multipart_body;
+use rcurl::net::{BoxedStream, negotiate_socks5_gssapi_stream};
 use rcurl::tls::{hex_lower, verify_ocsp_for_cert};
 use rcurl::types::{FormField, FormSource, OperationConfig, ResumeOffset, TransferStats};
 use rcurl::util::normalize_url_with_default_scheme;
@@ -2791,4 +2798,908 @@ async fn live_ffi_callbacks_pause_and_nonblocking_multi() {
         curl_multi_cleanup(multi2);
         curl_easy_cleanup(ep);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_altsvc_h2proxy_expect100_and_strict_parity() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+
+    // Self-signed CA + leaf TLS identity valid for 127.0.0.1 and localhost
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let ca_kp = RcgenKeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+    let mut cert_params =
+        CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap();
+    cert_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let kp = RcgenKeyPair::generate().unwrap();
+    let cert = cert_params.signed_by(&kp, &ca_cert, &ca_kp).unwrap();
+    let ca_path = tmp_dir.path().join("ca.pem");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+    // 1. Alt-Svc H2 upgrade & fallback to origin
+    let mut h2_alt_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(cert.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der())),
+    )
+    .unwrap();
+    h2_alt_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let alt_acceptor = TlsAcceptor::from(Arc::new(h2_alt_cfg));
+    let alt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alt_port = alt_listener.local_addr().unwrap().port();
+    let alt_shutdown = Arc::new(AtomicBool::new(false));
+    let alt_shut_srv = alt_shutdown.clone();
+    let alt_hits = Arc::new(AtomicUsize::new(0));
+    let alt_hits_srv = alt_hits.clone();
+    tokio::spawn(async move {
+        while !alt_shut_srv.load(Ordering::SeqCst) {
+            let Ok((tcp, _)) = alt_listener.accept().await else { break };
+            if alt_shut_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            let acc = alt_acceptor.clone();
+            let hits = alt_hits_srv.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acc.accept(tcp).await
+                    && let Ok(mut conn) = h2::server::handshake(tls).await
+                {
+                    while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                        if let Ok(mut send) = respond.send_response(resp, false) {
+                            let _ = send.send_data(bytes::Bytes::from_static(b"alt-h2-ok"), true);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut orig_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(cert.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der())),
+    )
+    .unwrap();
+    orig_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let orig_acceptor = TlsAcceptor::from(Arc::new(orig_cfg));
+    let orig_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let orig_port = orig_listener.local_addr().unwrap().port();
+    let orig_hits = Arc::new(AtomicUsize::new(0));
+    let orig_hits_srv = orig_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = orig_listener.accept().await else { break };
+            let acc = orig_acceptor.clone();
+            let hits = orig_hits_srv.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acc.accept(tcp).await {
+                    let mut tmp = [0u8; 1024];
+                    let _ = tls.read(&mut tmp).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nAlt-Svc: h2=\"127.0.0.1:{alt_port}\"; ma=3600\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-ok"
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let altsvc_file = tmp_dir.path().join("altsvc.txt");
+    let orig_url = format!("https://127.0.0.1:{orig_port}/test");
+    let r1 = Command::new(rcurl_bin())
+        .args(["-sS", "--cacert", ca_path.to_str().unwrap(), "--alt-svc", altsvc_file.to_str().unwrap(), &orig_url])
+        .output()
+        .unwrap();
+    assert!(r1.status.success(), "r1 failed: {}", String::from_utf8_lossy(&r1.stderr));
+    assert_eq!(r1.stdout, b"origin-ok");
+
+    let r2 = Command::new(rcurl_bin())
+        .args(["-sS", "--cacert", ca_path.to_str().unwrap(), "--alt-svc", altsvc_file.to_str().unwrap(), &orig_url])
+        .output()
+        .unwrap();
+    assert!(r2.status.success(), "r2 failed: {}", String::from_utf8_lossy(&r2.stderr));
+    assert_eq!(r2.stdout, b"alt-h2-ok");
+    assert_eq!(alt_hits.load(Ordering::SeqCst), 1);
+
+    // Fallback to origin when alt-svc target stops accepting
+    alt_shutdown.store(true, Ordering::SeqCst);
+    let _ = tokio::net::TcpStream::connect(("127.0.0.1", alt_port)).await;
+    let r3 = Command::new(rcurl_bin())
+        .args(["-sS", "--cacert", ca_path.to_str().unwrap(), "--alt-svc", altsvc_file.to_str().unwrap(), &orig_url])
+        .output()
+        .unwrap();
+    assert!(r3.status.success(), "r3 failed: {}", String::from_utf8_lossy(&r3.stderr));
+    assert_eq!(r3.stdout, b"origin-ok");
+
+    // 2. --proxy-http2 HTTP/2 CONNECT tunnel
+    let target_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_http.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = target_http.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nvia-h2-proxy")
+                .await;
+        }
+    });
+
+    let mut proxy_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(cert.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der())),
+    )
+    .unwrap();
+    proxy_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let proxy_acc = TlsAcceptor::from(Arc::new(proxy_cfg));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let saw_h2_connect = Arc::new(AtomicBool::new(false));
+    let saw_h2_c = saw_h2_connect.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = proxy_listener.accept().await
+            && let Ok(tls) = proxy_acc.accept(tcp).await
+            && let Ok(mut conn) = h2::server::handshake(tls).await
+        {
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                if req.method() == http::Method::CONNECT {
+                    saw_h2_c.store(true, Ordering::SeqCst);
+                }
+                let auth = req
+                    .uri()
+                    .authority()
+                    .map(|a| a.as_str().to_string())
+                    .unwrap_or_default();
+                if let Ok(upstream) = tokio::net::TcpStream::connect(&auth).await {
+                    let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                    if let Ok(mut send_to_client) = respond.send_response(resp, false) {
+                        let mut recv_from_client = req.into_body();
+                        let (mut ur, mut uw) = upstream.into_split();
+                        tokio::spawn(async move {
+                            while let Some(Ok(chunk)) = recv_from_client.data().await {
+                                let _ = recv_from_client.flow_control().release_capacity(chunk.len());
+                                if uw.write_all(&chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = ur.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                if send_to_client
+                                    .send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false)
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = send_to_client.send_data(bytes::Bytes::new(), true);
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let p_out = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--proxy-http2",
+            "--proxy-insecure",
+            "-p",
+            "-x",
+            &format!("https://127.0.0.1:{proxy_port}"),
+            &format!("http://127.0.0.1:{target_port}/hello"),
+        ])
+        .output()
+        .unwrap();
+    assert!(p_out.status.success(), "stderr={}", String::from_utf8_lossy(&p_out.stderr));
+    assert!(saw_h2_connect.load(Ordering::SeqCst));
+    assert_eq!(p_out.stdout, b"via-h2-proxy");
+
+    // 3. Auto Expect: 100-continue on >1 MiB PUT/POST & -H "Expect:" opt-out
+    let exp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let exp_port = exp_listener.local_addr().unwrap().port();
+    let exp_count = Arc::new(AtomicUsize::new(0));
+    let exp_count_srv = exp_count.clone();
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut s, _)) = exp_listener.accept().await else { break };
+            let exp_c = exp_count_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let hdr_end = loop {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                let has_100 = head
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("expect:") && l.to_ascii_lowercase().contains("100-continue"));
+                if has_100 {
+                    exp_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                    let _ = s.flush().await;
+                }
+                let cl: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut got = buf.len() - hdr_end;
+                while got < cl {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+
+    let big_exp_file = tmp_dir.path().join("big_exp.bin");
+    std::fs::write(&big_exp_file, vec![b'E'; 1_100_000]).unwrap();
+    let e_auto = Command::new(rcurl_bin())
+        .args(["-sS", "-T", big_exp_file.to_str().unwrap(), &format!("http://127.0.0.1:{exp_port}/up")])
+        .output()
+        .unwrap();
+    assert!(e_auto.status.success());
+    assert_eq!(e_auto.stdout, b"ok");
+    assert_eq!(exp_count.load(Ordering::SeqCst), 1);
+
+    let e_suppressed = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "-H",
+            "Expect:",
+            "-T",
+            big_exp_file.to_str().unwrap(),
+            &format!("http://127.0.0.1:{exp_port}/up2"),
+        ])
+        .output()
+        .unwrap();
+    assert!(e_suppressed.status.success());
+    assert_eq!(e_suppressed.stdout, b"ok");
+    assert_eq!(exp_count.load(Ordering::SeqCst), 1);
+
+    // 4. CLI exit code 2 on missing URL / missing arg + FFI CURLE_UNKNOWN_OPTION (48)
+    let no_url = Command::new(rcurl_bin()).arg("-q").output().unwrap();
+    assert_eq!(no_url.status.code(), Some(2));
+    let missing_arg = Command::new(rcurl_bin()).args(["-q", "-o"]).output().unwrap();
+    assert_eq!(missing_arg.status.code(), Some(2));
+    unsafe {
+        let e = curl_easy_init();
+        assert_eq!(curl_easy_setopt(e, 99999, 1 as c_long), 48);
+        assert_eq!(curl_easy_setopt(e, 19999, ptr::null::<c_void>()), 48);
+        curl_easy_cleanup(e);
+    }
+}
+
+#[derive(Debug)]
+struct StaticServerCertResolver(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for StaticServerCertResolver {
+    fn resolve(&self, _client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+struct MockSocksGss {
+    leg: u8,
+}
+
+impl GssSession for MockSocksGss {
+    fn step(&mut self, in_token: Option<&[u8]>) -> rcurl::error::Result<(Vec<u8>, bool)> {
+        if self.leg == 0 {
+            self.leg = 1;
+            return Ok((b"CLI_INIT".to_vec(), true));
+        }
+        assert_eq!(in_token, Some(&b"SRV_CHAL"[..]));
+        self.leg = 2;
+        Ok((b"CLI_ACK".to_vec(), false))
+    }
+
+    fn wrap(&mut self, conf_req: bool, data: &[u8]) -> rcurl::error::Result<Vec<u8>> {
+        let mask = if conf_req { 0x5A } else { 0x00 };
+        let mut out = Vec::with_capacity(1 + data.len());
+        out.push(u8::from(conf_req));
+        out.extend(data.iter().map(|b| b ^ mask));
+        Ok(out)
+    }
+
+    fn unwrap(&mut self, token: &[u8]) -> rcurl::error::Result<(Vec<u8>, bool)> {
+        let conf = token.first().copied().unwrap_or(0) != 0;
+        let mask = if conf { 0x5A } else { 0x00 };
+        Ok((token[1..].iter().map(|b| b ^ mask).collect(), conf))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_revoke_best_effort_socks5_gssapi_and_proxy_http3() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Build CA + leaf PKI for OCSP, CRL, and HTTP/3 proxy tests
+    let mut ca_params = CertificateParams::new(vec!["BestEffort CA".to_string()]).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.distinguished_name.push(DnType::CommonName, "BestEffort CA");
+    let ca_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+    let mut unrelated_ca_params = CertificateParams::new(vec!["Other CA".to_string()]).unwrap();
+    unrelated_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    unrelated_ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    unrelated_ca_params.distinguished_name.push(DnType::CommonName, "Other CA");
+    let unrelated_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let unrelated_ca = unrelated_ca_params.self_signed(&unrelated_kp).unwrap();
+
+    let serial_bytes = vec![0x01, 0x23, 0x45, 0x67];
+    let mut ee_params = CertificateParams::new(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    ee_params.serial_number = Some(SerialNumber::from_slice(&serial_bytes));
+    let ee_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let ee_cert = ee_params.signed_by(&ee_kp, &ca_cert, &ca_kp).unwrap();
+    let ee_der = CertificateDer::from(ee_cert.der().to_vec());
+    let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+    let ee_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ee_kp.serialize_der()));
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let revoked_ocsp = build_signed_ocsp_der(
+        ca_cert.der(),
+        &ca_kp.serialize_der(),
+        &serial_bytes,
+        true,
+        now_secs,
+        now_secs + 3600,
+    );
+    let expired_ocsp = build_signed_ocsp_der(
+        ca_cert.der(),
+        &ca_kp.serialize_der(),
+        &serial_bytes,
+        false,
+        now_secs - 7200,
+        now_secs - 600,
+    );
+
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=no ocsp, 1=expired ocsp, 2=revoked ocsp
+    let mode_c = mode.clone();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let signing_key = provider.key_provider.load_private_key(ee_key.clone_key()).unwrap();
+    let no_ocsp_ck = Arc::new(rustls::sign::CertifiedKey::new(
+        vec![ee_der.clone(), ca_der.clone()],
+        signing_key.clone(),
+    ));
+    let mut expired_ck_val =
+        rustls::sign::CertifiedKey::new(vec![ee_der.clone(), ca_der.clone()], signing_key.clone());
+    expired_ck_val.ocsp = Some(expired_ocsp);
+    let expired_ck = Arc::new(expired_ck_val);
+    let mut revoked_ck_val =
+        rustls::sign::CertifiedKey::new(vec![ee_der.clone(), ca_der.clone()], signing_key);
+    revoked_ck_val.ocsp = Some(revoked_ocsp);
+    let revoked_ck = Arc::new(revoked_ck_val);
+
+    let make_tls_cfg = |ck: Arc<rustls::sign::CertifiedKey>| {
+        let p = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(p)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(StaticServerCertResolver(ck))),
+        )
+    };
+    let acc_none = TlsAcceptor::from(make_tls_cfg(no_ocsp_ck));
+    let acc_exp = TlsAcceptor::from(make_tls_cfg(expired_ck));
+    let acc_rev = TlsAcceptor::from(make_tls_cfg(revoked_ck));
+
+    let ocsp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ocsp_port = ocsp_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = ocsp_listener.accept().await else { break };
+            let m = mode_c.load(Ordering::SeqCst);
+            let acc = match m {
+                1 => acc_exp.clone(),
+                2 => acc_rev.clone(),
+                _ => acc_none.clone(),
+            };
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acc.accept(tcp).await {
+                    let mut buf = [0u8; 1024];
+                    let _ = tls.read(&mut buf).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nocsp")
+                        .await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Missing OCSP: fails without best-effort, succeeds with --ssl-revoke-best-effort
+    mode.store(0, Ordering::SeqCst);
+    let m0_strict = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--cert-status",
+            &format!("https://127.0.0.1:{ocsp_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!m0_strict.status.success());
+
+    let m0_best = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--cert-status",
+            "--ssl-revoke-best-effort",
+            &format!("https://127.0.0.1:{ocsp_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert!(m0_best.status.success(), "stderr={}", String::from_utf8_lossy(&m0_best.stderr));
+    assert_eq!(m0_best.stdout, b"ocsp");
+
+    // Expired OCSP: fails strict, succeeds best-effort
+    mode.store(1, Ordering::SeqCst);
+    let m1_strict = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--cert-status",
+            &format!("https://127.0.0.1:{ocsp_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!m1_strict.status.success());
+
+    let m1_best = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--cert-status",
+            "--ssl-revoke-best-effort",
+            &format!("https://127.0.0.1:{ocsp_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert!(m1_best.status.success());
+    assert_eq!(m1_best.stdout, b"ocsp");
+
+    // Explicitly REVOKED OCSP: MUST still fail even with --ssl-revoke-best-effort
+    mode.store(2, Ordering::SeqCst);
+    let m2_best = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--cert-status",
+            "--ssl-revoke-best-effort",
+            &format!("https://127.0.0.1:{ocsp_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!m2_best.status.success());
+
+    // CRL best-effort vs explicit CRL revocation
+    mode.store(0, Ordering::SeqCst);
+    let partial_crl = CertificateRevocationListParams {
+        this_update: date_time_ymd(2025, 1, 1),
+        next_update: date_time_ymd(2030, 1, 1),
+        crl_number: SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: vec![],
+        key_identifier_method: KeyIdMethod::Sha256,
+    }
+    .signed_by(&unrelated_ca, &unrelated_kp)
+    .unwrap();
+    let partial_crl_path = dir.path().join("partial.crl.pem");
+    std::fs::write(&partial_crl_path, partial_crl.pem().unwrap()).unwrap();
+
+    let revoked_crl = CertificateRevocationListParams {
+        this_update: date_time_ymd(2025, 1, 1),
+        next_update: date_time_ymd(2030, 1, 1),
+        crl_number: SerialNumber::from(2u64),
+        issuing_distribution_point: None,
+        revoked_certs: vec![RevokedCertParams {
+            serial_number: SerialNumber::from_slice(&serial_bytes),
+            revocation_time: date_time_ymd(2025, 1, 2),
+            reason_code: Some(RevocationReason::KeyCompromise),
+            invalidity_date: None,
+        }],
+        key_identifier_method: KeyIdMethod::Sha256,
+    }
+    .signed_by(&ca_cert, &ca_kp)
+    .unwrap();
+    let revoked_crl_path = dir.path().join("revoked.crl.pem");
+    std::fs::write(&revoked_crl_path, revoked_crl.pem().unwrap()).unwrap();
+
+    let crl_strict = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--crlfile",
+            partial_crl_path.to_str().unwrap(),
+            &format!("https://127.0.0.1:{ocsp_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!crl_strict.status.success());
+
+    let crl_best = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--crlfile",
+            partial_crl_path.to_str().unwrap(),
+            "--ssl-revoke-best-effort",
+            &format!("https://127.0.0.1:{ocsp_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert!(crl_best.status.success(), "stderr={}", String::from_utf8_lossy(&crl_best.stderr));
+    assert_eq!(crl_best.stdout, b"ocsp");
+
+    let crl_revoked_still_fails = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--crlfile",
+            revoked_crl_path.to_str().unwrap(),
+            "--ssl-revoke-best-effort",
+            &format!("https://127.0.0.1:{ocsp_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!crl_revoked_still_fails.status.success());
+
+    // 2. RFC 1961 SOCKS5 GSSAPI negotiation (standard conf=2 + NEC clear prot=1) + FFI SOCKS5 options
+    for nec in [false, true] {
+        let gss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gss_addr = gss_listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let (mut s, _) = gss_listener.accept().await.unwrap();
+            async fn read_frame(s: &mut tokio::net::TcpStream) -> (u8, u8, Vec<u8>) {
+                let mut h = [0u8; 4];
+                s.read_exact(&mut h).await.unwrap();
+                let len = u16::from_be_bytes([h[2], h[3]]) as usize;
+                let mut b = vec![0u8; len];
+                if len > 0 {
+                    s.read_exact(&mut b).await.unwrap();
+                }
+                (h[0], h[1], b)
+            }
+            let (ver, mtyp, tok1) = read_frame(&mut s).await;
+            assert_eq!((ver, mtyp, tok1.as_slice()), (1, 1, b"CLI_INIT".as_slice()));
+            let mut reply1 = vec![1u8, 1];
+            reply1.extend_from_slice(&(8u16).to_be_bytes());
+            reply1.extend_from_slice(b"SRV_CHAL");
+            s.write_all(&reply1).await.unwrap();
+
+            let (ver, mtyp, tok2) = read_frame(&mut s).await;
+            assert_eq!((ver, mtyp, tok2.as_slice()), (1, 1, b"CLI_ACK".as_slice()));
+
+            let (ver, mtyp, p_req) = read_frame(&mut s).await;
+            assert_eq!((ver, mtyp), (1, 2));
+            let mask = if nec {
+                assert_eq!(p_req, vec![0]);
+                let r = [1u8, 2, 0, 1, 1];
+                s.write_all(&r).await.unwrap();
+                0x00u8
+            } else {
+                assert_eq!(p_req, vec![0, 0]);
+                let r = [1u8, 2, 0, 2, 1, 2 ^ 0x5A];
+                s.write_all(&r).await.unwrap();
+                0x5Au8
+            };
+
+            let (ver, mtyp, enc_ping) = read_frame(&mut s).await;
+            assert_eq!((ver, mtyp), (1, 3));
+            let expect_conf = u8::from(!nec);
+            assert_eq!(enc_ping[0], expect_conf);
+            let plain: Vec<u8> = enc_ping[1..].iter().map(|b| b ^ mask).collect();
+            assert_eq!(plain, b"HELLO_GSS");
+            let mut resp_tok = vec![expect_conf];
+            resp_tok.extend(b"WORLD_GSS".iter().map(|b| b ^ mask));
+            let mut frame = vec![1u8, 3];
+            frame.extend_from_slice(&(resp_tok.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&resp_tok);
+            s.write_all(&frame).await.unwrap();
+        });
+
+        let tcp = tokio::net::TcpStream::connect(gss_addr).await.unwrap();
+        let boxed: BoxedStream = Box::new(tcp);
+        let mut wrapped =
+            negotiate_socks5_gssapi_stream(boxed, Box::new(MockSocksGss { leg: 0 }), nec)
+                .await
+                .unwrap();
+        wrapped.write_all(b"HELLO_GSS").await.unwrap();
+        wrapped.flush().await.unwrap();
+        let mut rb = [0u8; 9];
+        wrapped.read_exact(&mut rb).await.unwrap();
+        assert_eq!(&rb, b"WORLD_GSS");
+        srv_handle.await.unwrap();
+    }
+
+    unsafe {
+        let e = curl_easy_init();
+        assert_eq!(curl_easy_setopt(e, 180, 1 as c_long), 0); // CURLOPT_SOCKS5_GSSAPI_NEC
+        assert_eq!(curl_easy_setopt(e, 267, 5 as c_long), 0); // CURLOPT_SOCKS5_AUTH (basic | gssapi)
+        assert_eq!(curl_easy_setopt(e, 216, ((1 << 3) | (1 << 5)) as c_long), 0); // CURLOPT_SSL_OPTIONS
+        assert_eq!(curl_easy_setopt(e, 101, 3 as c_long), 0); // CURLOPT_PROXYTYPE = CURLPROXY_HTTPS2
+        curl_easy_cleanup(e);
+    }
+
+    // Verify CLI binary --socks5-gssapi sends RFC 1961 method 0x01 in SOCKS5 greeting
+    let s5_cli = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s5_cli_addr = s5_cli.local_addr().unwrap();
+    let saw_gss_method = Arc::new(AtomicBool::new(false));
+    let saw_gss_srv = saw_gss_method.clone();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = s5_cli.accept().await {
+            let mut hdr = [0u8; 2];
+            if s.read_exact(&mut hdr).await.is_ok() {
+                let mut meths = vec![0u8; hdr[1] as usize];
+                let _ = s.read_exact(&mut meths).await;
+                if meths.contains(&1) {
+                    saw_gss_srv.store(true, Ordering::SeqCst);
+                }
+            }
+            let _ = s.write_all(&[5, 0xFF]).await;
+        }
+    });
+    let s5_cli_out = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--socks5-gssapi",
+            "--socks5-basic",
+            "-x",
+            &format!("socks5://{s5_cli_addr}"),
+            "http://example.org/",
+        ])
+        .output()
+        .unwrap();
+    assert!(!s5_cli_out.status.success());
+    assert!(saw_gss_method.load(Ordering::SeqCst));
+
+    // 3. Live --proxy-http3 QUIC CONNECT tunnel with 407 proxy Digest challenge -> HTTPS origin (+ >64KiB POST)
+    let h3_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = h3_origin.local_addr().unwrap().port();
+    let o_cert = CertificateDer::from(ee_cert.der().to_vec());
+    let o_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ee_kp.serialize_der()));
+    let o_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let o_tls = rustls::ServerConfig::builder_with_provider(o_provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![o_cert], o_key)
+        .unwrap();
+    let o_acc = TlsAcceptor::from(Arc::new(o_tls));
+    tokio::spawn(async move {
+        if let Ok((s, _)) = h3_origin.accept().await
+            && let Ok(mut tls) = o_acc.accept(s).await
+        {
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let hdr_end = loop {
+                let n = tls.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if let Some(p) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&req_buf[..hdr_end]).to_string();
+            let cl: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            while req_buf.len() - hdr_end < cl {
+                let n = tls.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            let body_msg = format!("via-h3-proxy:{}", req_buf.len() - hdr_end);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_msg}",
+                body_msg.len()
+            );
+            let _ = tls.write_all(resp.as_bytes()).await;
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let p_cert = CertificateDer::from(ee_cert.der().to_vec());
+    let p_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ee_kp.serialize_der()));
+    let p_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut p_tls = rustls::ServerConfig::builder_with_provider(p_provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![p_cert], p_key)
+        .unwrap();
+    p_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_srv = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(p_tls)).unwrap();
+    let h3_ep = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(quic_srv)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let h3_proxy_port = h3_ep.local_addr().unwrap().port();
+    let saw_h3_407 = Arc::new(AtomicBool::new(false));
+    let saw_h3_connect = Arc::new(AtomicBool::new(false));
+    let s407 = saw_h3_407.clone();
+    let sconn = saw_h3_connect.clone();
+
+    tokio::spawn(async move {
+        if let Some(incoming) = h3_ep.accept().await
+            && let Ok(conn) = incoming.await
+            && let Ok(mut h3_conn) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+        {
+            while let Ok(Some(resolver)) = h3_conn.accept().await {
+                let s407 = s407.clone();
+                let sconn = sconn.clone();
+                tokio::spawn(async move {
+                    let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                        return;
+                    };
+                    if req.method() != http::Method::CONNECT {
+                        return;
+                    }
+                    let got_auth = req
+                        .headers()
+                        .get("proxy-authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !got_auth.starts_with("Digest ") || !got_auth.contains("username=\"puser\"") {
+                        s407.store(true, Ordering::SeqCst);
+                        let resp = Response::builder()
+                            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                            .header(
+                                "proxy-authenticate",
+                                "Digest realm=\"h3proxy\", nonce=\"h3nonce1\", algorithm=MD5, qop=\"auth\"",
+                            )
+                            .body(())
+                            .unwrap();
+                        let _ = stream.send_response(resp).await;
+                        let _ = stream.finish().await;
+                        return;
+                    }
+                    sconn.store(true, Ordering::SeqCst);
+                    let auth = req
+                        .uri()
+                        .authority()
+                        .map(|a| a.as_str().to_string())
+                        .unwrap_or_default();
+                    if let Ok(upstream) = tokio::net::TcpStream::connect(&auth).await {
+                        let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                        if stream.send_response(resp).await.is_ok() {
+                            let (mut h3_send, mut h3_recv) = stream.split();
+                            let (mut ur, mut uw) = upstream.into_split();
+                            tokio::spawn(async move {
+                                while let Ok(Some(mut chunk)) = h3_recv.recv_data().await {
+                                    while chunk.has_remaining() {
+                                        let bytes = chunk.chunk();
+                                        if uw.write_all(bytes).await.is_err() {
+                                            return;
+                                        }
+                                        let n = bytes.len();
+                                        chunk.advance(n);
+                                    }
+                                }
+                            });
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = ur.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                if h3_send
+                                    .send_data(bytes::Bytes::copy_from_slice(&buf[..n]))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = h3_send.finish().await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let h3_payload_file = dir.path().join("h3_post.bin");
+    std::fs::write(&h3_payload_file, vec![b'H'; 120_000]).unwrap();
+    let h3_out = Command::new(rcurl_bin())
+        .args([
+            "-sS",
+            "--cacert",
+            ca_path.to_str().unwrap(),
+            "--proxy-http3",
+            "--proxy-cacert",
+            ca_path.to_str().unwrap(),
+            "--proxy-digest",
+            "--proxy-user",
+            "puser:ppass",
+            "-x",
+            &format!("https://127.0.0.1:{h3_proxy_port}"),
+            "--data-binary",
+            &format!("@{}", h3_payload_file.display()),
+            &format!("https://127.0.0.1:{origin_port}/h3proxy"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        h3_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&h3_out.stderr)
+    );
+    assert!(saw_h3_407.load(Ordering::SeqCst));
+    assert!(saw_h3_connect.load(Ordering::SeqCst));
+    assert_eq!(h3_out.stdout, b"via-h3-proxy:120000");
 }

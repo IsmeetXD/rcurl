@@ -1,7 +1,10 @@
 use crate::auth::{DigestChallenge, basic_auth_header, parse_userpwd, pick_auth_from_challenges};
 use crate::dns::resolve_via_custom_dns;
 use crate::error::{CurlCode, RcurlError, Result};
-use crate::gssapi::generate_spnego_token;
+use crate::gssapi::{
+    GSS_C_CONF_FLAG, GSS_C_DELEG_FLAG, GSS_C_INTEG_FLAG, GSS_C_MUTUAL_FLAG, GSS_C_REPLAY_FLAG,
+    GSS_C_SEQUENCE_FLAG, GssClientContext, GssSession, generate_spnego_token,
+};
 use crate::ntlm::{build_ntlm_type1, build_ntlm_type3};
 use crate::tls::{TlsCapture, build_client_config};
 use crate::trace::Tracer;
@@ -9,7 +12,10 @@ use crate::types::{
     AuthPreference, ConnectToEntry, IpVersionPref, OperationConfig, ProxyConfig, ProxyKind,
     ResolveEntry, TlsConfig, TransferCallbacks,
 };
+use crate::util::normalize_domain_ascii;
 use base64::Engine;
+use bytes::{Buf, Bytes};
+use http::{Method, Request};
 use rustls::pki_types::ServerName;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
@@ -154,23 +160,6 @@ impl<S> ThrottledStream<S> {
 pub(crate) fn throttled_stream<S>(inner: S, cfg: &OperationConfig) -> ThrottledStream<S> {
     let send_limit = cfg.max_send_speed.or(cfg.limit_rate);
     ThrottledStream::with_limits(inner, cfg.limit_rate, send_limit)
-}
-
-fn effective_tls_for_cfg(cfg: &OperationConfig) -> std::borrow::Cow<'_, TlsConfig> {
-    if (cfg.ssl_sessions.is_some() && cfg.tls.ssl_sessions.is_none())
-        || (cfg.ssl_auto_client_cert && !cfg.tls.auto_client_cert)
-    {
-        let mut t = cfg.tls.clone();
-        if t.ssl_sessions.is_none() {
-            t.ssl_sessions = cfg.ssl_sessions.clone();
-        }
-        if cfg.ssl_auto_client_cert {
-            t.auto_client_cert = true;
-        }
-        std::borrow::Cow::Owned(t)
-    } else {
-        std::borrow::Cow::Borrowed(&cfg.tls)
-    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for ThrottledStream<S> {
@@ -384,7 +373,7 @@ fn is_noproxy(cfg: &OperationConfig, target: &Url) -> bool {
 }
 
 pub fn matches_noproxy(host: &str, port: u16, noproxy: &str) -> bool {
-    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_lower = normalize_domain_ascii(host);
     for entry in noproxy.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
         if entry == "*" {
             return true;
@@ -410,7 +399,7 @@ pub fn matches_noproxy(host: &str, port: u16, noproxy: &str) -> bool {
         {
             return true;
         }
-        let pat_clean = pat_host.trim_start_matches('.').to_ascii_lowercase();
+        let pat_clean = normalize_domain_ascii(pat_host.trim_start_matches('.'));
         if pat_clean.is_empty() {
             continue;
         }
@@ -452,10 +441,16 @@ pub fn apply_connect_to(
     port: u16,
     entries: &[ConnectToEntry],
 ) -> (String, u16) {
+    let host_norm = normalize_domain_ascii(host);
     for e in entries {
+        let src_norm = if e.source_host.is_empty() || e.source_host == "*" {
+            String::new()
+        } else {
+            normalize_domain_ascii(&e.source_host)
+        };
         let host_match = e.source_host.is_empty()
             || e.source_host == "*"
-            || e.source_host.eq_ignore_ascii_case(host);
+            || src_norm == host_norm;
         let port_match = e.source_port.is_none() || e.source_port == Some(port);
         if host_match && port_match {
             let target_h = if e.target_host.is_empty() {
@@ -558,9 +553,9 @@ pub async fn resolve_host_addrs_ex(
     cache_ttl: Duration,
     shuffle: bool,
 ) -> Result<Vec<SocketAddr>> {
-    let clean_host = host.trim_matches(['[', ']']);
+    let clean_host = normalize_domain_ascii(host);
     for entry in resolve_entries {
-        if (entry.host == "*" || entry.host.eq_ignore_ascii_case(clean_host))
+        if (entry.host == "*" || normalize_domain_ascii(&entry.host) == clean_host)
             && (entry.port == 0 || entry.port == port)
         {
             let mut filtered: Vec<SocketAddr> = entry
@@ -590,12 +585,12 @@ pub async fn resolve_host_addrs_ex(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    if let Some(mut cached) = dns_cache_get(clean_host, port, ip_pref, cache_ttl) {
+    if let Some(mut cached) = dns_cache_get(&clean_host, port, ip_pref, cache_ttl) {
         shuffle_addrs_if_needed(&mut cached, shuffle);
         return Ok(cached);
     }
 
-    let lookup = tokio::net::lookup_host((clean_host, port))
+    let lookup = tokio::net::lookup_host((clean_host.as_str(), port))
         .await
         .map_err(|e| {
             RcurlError::new(
@@ -622,7 +617,7 @@ pub async fn resolve_host_addrs_ex(
         ));
     }
     if !cache_ttl.is_zero() {
-        dns_cache_put(clean_host, port, ip_pref, &addrs);
+        dns_cache_put(&clean_host, port, ip_pref, &addrs);
     }
     shuffle_addrs_if_needed(&mut addrs, shuffle);
     Ok(addrs)
@@ -722,7 +717,7 @@ pub async fn connect_for_url(
         let mut t_appconnect = Duration::ZERO;
         if is_tls {
             let host = target.host_str().unwrap_or("localhost");
-            let eff_tls = effective_tls_for_cfg(cfg);
+            let eff_tls = cfg.effective_tls();
             let (tls_stream, alpn) =
                 wrap_tls(stream, host, &eff_tls, alpn_protocols, tls_capture.clone(), cfg.connect_timeout)
                     .await?;
@@ -808,6 +803,73 @@ pub async fn connect_for_url(
             conn_id,
             &format!("Uses proxy {}:{}", first_hop.host, first_hop.port),
         );
+
+        let need_tunnel = force_tunnel
+            || is_tls
+            || proxy_cfg.tunnel
+            || (cfg.proxy_http3 && proxy_cfg.kind == ProxyKind::Https)
+            || matches!(
+                proxy_cfg.kind,
+                ProxyKind::Socks4 | ProxyKind::Socks4a | ProxyKind::Socks5 | ProxyKind::Socks5h
+            );
+
+        if cfg.proxy_http3 && proxy_cfg.kind == ProxyKind::Https {
+            if pre_opt.is_some() {
+                return Err(RcurlError::new(
+                    CurlCode::Proxy,
+                    "--proxy-http3 cannot be combined with a TCP preproxy",
+                ));
+            }
+            let (http_connect_code, raw_hdrs, h3_tunnel, remote_addr, local_addr, t_connect, h3_tls_cap) =
+                http3_connect_tunnel(
+                    &first_addrs,
+                    &proxy_cfg,
+                    &orig_host,
+                    orig_port,
+                    cfg.connect_timeout,
+                    tracer,
+                    xfer_id,
+                    conn_id,
+                )
+                .await?;
+            let connect_headers_raw = (!proxy_cfg.suppress_connect_headers).then_some(raw_hdrs);
+            let mut stream: BoxedStream = Box::new(throttled_stream(h3_tunnel, cfg));
+            let mut negotiated_alpn = None;
+            let mut t_appconnect = Duration::ZERO;
+            if is_tls {
+                let eff_tls = cfg.effective_tls();
+                let (tls_stream, alpn) = wrap_tls(
+                    stream,
+                    &orig_host,
+                    &eff_tls,
+                    alpn_protocols,
+                    tls_capture.clone(),
+                    cfg.connect_timeout,
+                )
+                .await?;
+                stream = Box::new(tls_stream);
+                negotiated_alpn = alpn;
+                t_appconnect = overall_start.elapsed();
+            }
+            return Ok(ConnectedStream {
+                stream,
+                raw_fd: None,
+                remote_ip: remote_addr.ip().to_string(),
+                remote_port: remote_addr.port(),
+                local_ip: local_addr.ip().to_string(),
+                local_port: local_addr.port(),
+                negotiated_alpn,
+                proxy_used: true,
+                http_connect_code,
+                connect_headers_raw,
+                tls_capture,
+                proxy_tls_capture: h3_tls_cap,
+                time_namelookup: t_namelookup,
+                time_connect: t_connect,
+                time_appconnect: t_appconnect,
+            });
+        }
+
         let (tcp, remote_addr, local_addr) = connect_tcp_addrs(&first_addrs, cfg).await?;
         let t_connect = overall_start.elapsed();
         let raw_fd = Some(std::os::unix::io::AsRawFd::as_raw_fd(&tcp));
@@ -829,8 +891,8 @@ pub async fn connect_for_url(
                 })?;
                 stream = Box::new(tls_proxy);
             }
-            let _ = run_proxy_tunnel(
-                &mut stream,
+            let (_, _, s) = run_proxy_tunnel(
+                stream,
                 pre_cfg,
                 &proxy_cfg.host,
                 proxy_cfg.port,
@@ -841,6 +903,7 @@ pub async fn connect_for_url(
                 conn_id,
             )
             .await?;
+            stream = s;
             tracer.info(
                 xfer_id,
                 conn_id,
@@ -848,14 +911,16 @@ pub async fn connect_for_url(
             );
         }
 
+        let mut proxy_h2_client: Option<h2::client::SendRequest<Bytes>> = None;
+        let mut opt_stream = Some(stream);
         if proxy_cfg.kind == ProxyKind::Https {
-            let proxy_alpn = if cfg.proxy_http2 {
+            let proxy_alpn = if cfg.proxy_http2 && need_tunnel {
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]
             } else {
                 vec![b"http/1.1".to_vec()]
             };
-            let (tls_proxy, _) = wrap_tls(
-                stream,
+            let (tls_proxy, alpn_opt) = wrap_tls(
+                opt_stream.take().expect("proxy stream"),
                 &proxy_cfg.host,
                 &proxy_cfg.tls,
                 proxy_alpn,
@@ -864,37 +929,63 @@ pub async fn connect_for_url(
             )
             .await
             .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("Proxy TLS error: {}", e.message)))?;
-            stream = Box::new(tls_proxy);
+            if alpn_opt.as_deref() == Some("h2") {
+                let (client, h2_conn) = h2::client::handshake(tls_proxy)
+                    .await
+                    .map_err(|e| {
+                        RcurlError::new(
+                            CurlCode::Proxy,
+                            format!("HTTP/2 proxy handshake failed: {e}"),
+                        )
+                    })?;
+                tokio::spawn(async move {
+                    let _ = h2_conn.await;
+                });
+                proxy_h2_client = Some(client);
+            } else {
+                opt_stream = Some(Box::new(tls_proxy));
+            }
         }
 
-        let need_tunnel = force_tunnel
-            || is_tls
-            || proxy_cfg.tunnel
-            || matches!(
-                proxy_cfg.kind,
-                ProxyKind::Socks4 | ProxyKind::Socks4a | ProxyKind::Socks5 | ProxyKind::Socks5h
-            );
-
-        let (http_connect_code, connect_headers_raw) = run_proxy_tunnel(
-            &mut stream,
-            &proxy_cfg,
-            &orig_host,
-            orig_port,
-            cfg,
-            need_tunnel,
-            tracer,
-            xfer_id,
-            conn_id,
-        )
-        .await?;
+        let (http_connect_code, connect_headers_raw, mut stream) =
+            if let Some(h2_client) = proxy_h2_client {
+                let (code, raw_hdrs, h2_tunnel) = http2_connect_tunnel(
+                    h2_client,
+                    &orig_host,
+                    orig_port,
+                    &proxy_cfg,
+                    tracer,
+                    xfer_id,
+                    conn_id,
+                )
+                .await?;
+                let conn_hdrs = (!proxy_cfg.suppress_connect_headers).then_some(raw_hdrs);
+                let boxed: BoxedStream = Box::new(throttled_stream(h2_tunnel, cfg));
+                (code, conn_hdrs, boxed)
+            } else {
+                let s = opt_stream.take().expect("proxy stream");
+                run_proxy_tunnel(
+                    s,
+                    &proxy_cfg,
+                    &orig_host,
+                    orig_port,
+                    cfg,
+                    need_tunnel,
+                    tracer,
+                    xfer_id,
+                    conn_id,
+                )
+                .await?
+            };
 
         let mut negotiated_alpn = None;
         let mut t_appconnect = Duration::ZERO;
         if is_tls {
+            let eff_tls = cfg.effective_tls();
             let (tls_stream, alpn) = wrap_tls(
                 stream,
                 &orig_host,
-                &cfg.tls,
+                &eff_tls,
                 alpn_protocols,
                 tls_capture.clone(),
                 cfg.connect_timeout,
@@ -968,7 +1059,7 @@ pub async fn connect_for_url(
     let mut negotiated_alpn = None;
     let mut t_appconnect = Duration::ZERO;
     if is_tls {
-        let eff_tls = effective_tls_for_cfg(cfg);
+        let eff_tls = cfg.effective_tls();
         let (tls_stream, alpn) = wrap_tls(
             stream,
             &orig_host,
@@ -1463,7 +1554,7 @@ async fn wrap_tls(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_proxy_tunnel(
-    stream: &mut BoxedStream,
+    mut stream: BoxedStream,
     proxy_cfg: &ProxyConfig,
     dest_host: &str,
     dest_port: u16,
@@ -1472,14 +1563,14 @@ async fn run_proxy_tunnel(
     tracer: &Tracer,
     xfer_id: u64,
     conn_id: u64,
-) -> Result<(u16, Option<String>)> {
+) -> Result<(u16, Option<String>, BoxedStream)> {
     let mut http_connect_code = 0u16;
     let mut connect_headers_raw = None;
     match proxy_cfg.kind {
         ProxyKind::Socks4 | ProxyKind::Socks4a => {
             let is_4a = proxy_cfg.kind == ProxyKind::Socks4a;
             socks4_handshake(
-                stream,
+                &mut stream,
                 dest_host,
                 dest_port,
                 is_4a,
@@ -1491,7 +1582,12 @@ async fn run_proxy_tunnel(
         }
         ProxyKind::Socks5 | ProxyKind::Socks5h => {
             let remote_dns = proxy_cfg.kind == ProxyKind::Socks5h;
-            socks5_handshake(
+            let svc = cfg.proxy_service_name.as_deref().unwrap_or("rcmd");
+            let delegate = cfg
+                .delegation
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("always"));
+            stream = socks5_handshake(
                 stream,
                 dest_host,
                 dest_port,
@@ -1499,6 +1595,11 @@ async fn run_proxy_tunnel(
                 proxy_cfg.username.as_deref(),
                 proxy_cfg.password.as_deref(),
                 cfg.socks5_basic,
+                cfg.socks5_gssapi,
+                cfg.socks5_gssapi_nec,
+                &proxy_cfg.host,
+                svc,
+                delegate,
                 cfg.ip_version,
                 &cfg.resolve,
             )
@@ -1506,7 +1607,7 @@ async fn run_proxy_tunnel(
         }
         ProxyKind::Http | ProxyKind::Https if need_tunnel => {
             let (code, raw_hdrs) = http_connect_handshake(
-                stream,
+                &mut stream,
                 dest_host,
                 dest_port,
                 proxy_cfg,
@@ -1522,7 +1623,604 @@ async fn run_proxy_tunnel(
         }
         ProxyKind::Http | ProxyKind::Https => {}
     }
-    Ok((http_connect_code, connect_headers_raw))
+    Ok((http_connect_code, connect_headers_raw, stream))
+}
+
+fn format_authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn initial_proxy_connect_auth(proxy: &ProxyConfig) -> (Option<String>, bool) {
+    if proxy.auth_preference == AuthPreference::Negotiate {
+        let tok = generate_spnego_token("HTTP", &proxy.host, None, false).ok();
+        return (tok, false);
+    }
+    if let Some(u) = &proxy.username {
+        let creds = parse_userpwd(&format!("{u}:{}", proxy.password.as_deref().unwrap_or("")));
+        return match proxy.auth_preference {
+            AuthPreference::Ntlm => (Some(build_ntlm_type1("", "")), true),
+            AuthPreference::Digest => (None, false),
+            _ => (Some(basic_auth_header(&creds)), false),
+        };
+    }
+    (None, false)
+}
+
+fn solve_proxy_407_challenge(
+    proxy: &ProxyConfig,
+    authority: &str,
+    proxy_auth_hdrs: &[String],
+    ntlm_type1_sent: &mut bool,
+) -> Result<Option<String>> {
+    let pref = pick_auth_from_challenges(
+        proxy_auth_hdrs.iter().map(String::as_str),
+        proxy.auth_preference,
+    );
+    if pref == Some(AuthPreference::Negotiate) {
+        let chal = proxy_auth_hdrs
+            .iter()
+            .find(|h| h.to_ascii_lowercase().starts_with("negotiate "))
+            .and_then(|h| h.split_once(' ').map(|(_, v)| v.trim()));
+        if let Ok(tok) = generate_spnego_token("HTTP", &proxy.host, chal, false) {
+            return Ok(Some(tok));
+        }
+    }
+    if let Some(u) = &proxy.username {
+        let creds = parse_userpwd(&format!("{u}:{}", proxy.password.as_deref().unwrap_or("")));
+        match pref {
+            Some(AuthPreference::Ntlm) => {
+                if let Some(ntlm_chal) = proxy_auth_hdrs
+                    .iter()
+                    .find(|h| h.to_ascii_lowercase().starts_with("ntlm "))
+                {
+                    return Ok(Some(build_ntlm_type3(ntlm_chal, &creds)?));
+                }
+                if !*ntlm_type1_sent {
+                    *ntlm_type1_sent = true;
+                    return Ok(Some(build_ntlm_type1("", "")));
+                }
+            }
+            Some(AuthPreference::Digest) => {
+                if let Some(digest_chal) = proxy_auth_hdrs
+                    .iter()
+                    .find(|h| h.to_ascii_lowercase().starts_with("digest"))
+                    && let Some(mut digest) = DigestChallenge::parse(digest_chal)
+                {
+                    return Ok(Some(digest.build_authorization(
+                        &creds,
+                        "CONNECT",
+                        authority,
+                        &[],
+                    )));
+                }
+            }
+            Some(AuthPreference::Basic) => {
+                return Ok(Some(basic_auth_header(&creds)));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+struct H2TunnelStream {
+    send: h2::SendStream<Bytes>,
+    recv: h2::RecvStream,
+    read_buf: Bytes,
+    eof: bool,
+}
+
+impl AsyncRead for H2TunnelStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if !self.read_buf.is_empty() {
+                let n = buf.remaining().min(self.read_buf.len());
+                buf.put_slice(&self.read_buf[..n]);
+                self.read_buf.advance(n);
+                let _ = self.recv.flow_control().release_capacity(n);
+                return Poll::Ready(Ok(()));
+            }
+            if self.eof {
+                return Poll::Ready(Ok(()));
+            }
+            match self.recv.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if !chunk.is_empty() {
+                        self.read_buf = chunk;
+                    }
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io::Error::other(e))),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for H2TunnelStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let want = buf.len().min(65536);
+        self.send.reserve_capacity(want);
+        let avail = loop {
+            let cap = self.send.capacity();
+            if cap > 0 {
+                break cap;
+            }
+            match self.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "HTTP/2 proxy tunnel closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io::Error::other(e))),
+                Poll::Ready(Some(Ok(granted))) => {
+                    if granted > 0 {
+                        break granted;
+                    }
+                    self.send.reserve_capacity(want);
+                }
+            }
+        };
+        let n = buf.len().min(avail);
+        self.send
+            .send_data(Bytes::copy_from_slice(&buf[..n]), false)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let _ = self.send.send_data(Bytes::new(), true);
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn build_connect_request(
+    proto_label: &str,
+    authority: &str,
+    auth_header: Option<&str>,
+    proxy: &ProxyConfig,
+    tracer: &Tracer,
+    xfer_id: u64,
+    conn_id: u64,
+) -> Result<Request<()>> {
+    let mut req_builder = Request::builder().method(Method::CONNECT).uri(authority);
+    let mut req_log = format!("CONNECT {authority} {proto_label}\r\n");
+    if let Some(auth) = auth_header {
+        crate::util::reject_crlf_nul(auth, "Proxy-Authorization header")?;
+        req_builder = req_builder.header("proxy-authorization", auth);
+        req_log.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    for ph in &proxy.headers {
+        crate::util::reject_crlf_nul(ph, "proxy header")?;
+        if let Some((k, v)) = ph.split_once(':') {
+            req_builder = req_builder.header(k.trim(), v.trim());
+            req_log.push_str(&format!("{}: {}\r\n", k.trim(), v.trim()));
+        }
+    }
+    req_log.push_str("\r\n");
+    tracer.header_out(xfer_id, conn_id, &req_log);
+    req_builder
+        .body(())
+        .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("{proto_label} CONNECT request error: {e}")))
+}
+
+fn collect_connect_response_headers(
+    proto_label: &str,
+    resp: &http::Response<()>,
+    tracer: &Tracer,
+    xfer_id: u64,
+    conn_id: u64,
+) -> (u16, String, Vec<String>) {
+    let code = resp.status().as_u16();
+    let mut raw_hdrs = format!("{proto_label} {code}\r\n");
+    let mut proxy_auth_hdrs = Vec::new();
+    for (k, v) in resp.headers() {
+        let val = v.to_str().unwrap_or("");
+        raw_hdrs.push_str(&format!("{}: {}\r\n", k.as_str(), val));
+        if k.as_str().eq_ignore_ascii_case("proxy-authenticate") {
+            proxy_auth_hdrs.push(val.to_string());
+        }
+    }
+    raw_hdrs.push_str("\r\n");
+    tracer.header_in(xfer_id, conn_id, &raw_hdrs);
+    (code, raw_hdrs, proxy_auth_hdrs)
+}
+
+async fn http2_connect_tunnel(
+    mut h2_client: h2::client::SendRequest<Bytes>,
+    target_host: &str,
+    target_port: u16,
+    proxy: &ProxyConfig,
+    tracer: &Tracer,
+    xfer_id: u64,
+    conn_id: u64,
+) -> Result<(u16, String, H2TunnelStream)> {
+    let authority = format_authority(target_host, target_port);
+    crate::util::reject_crlf_nul(&authority, "proxy CONNECT authority")?;
+    let (mut auth_header, mut ntlm_type1_sent) = initial_proxy_connect_auth(proxy);
+
+    for attempt in 0..3 {
+        let mut ready = h2_client
+            .clone()
+            .ready()
+            .await
+            .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("HTTP/2 proxy closed: {e}")))?;
+
+        let req = build_connect_request(
+            "HTTP/2",
+            &authority,
+            auth_header.as_deref(),
+            proxy,
+            tracer,
+            xfer_id,
+            conn_id,
+        )?;
+        let (resp_fut, send_stream) = ready
+            .send_request(req, false)
+            .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("HTTP/2 CONNECT send failed: {e}")))?;
+
+        let resp = resp_fut
+            .await
+            .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("HTTP/2 CONNECT response failed: {e}")))?;
+        let (parts, recv_stream) = resp.into_parts();
+        let meta = http::Response::from_parts(parts, ());
+        let (code, raw_hdrs, proxy_auth_hdrs) =
+            collect_connect_response_headers("HTTP/2", &meta, tracer, xfer_id, conn_id);
+
+        if (200..300).contains(&code) {
+            let tunnel = H2TunnelStream {
+                send: send_stream,
+                recv: recv_stream,
+                read_buf: Bytes::new(),
+                eof: false,
+            };
+            return Ok((code, raw_hdrs, tunnel));
+        }
+
+        if code == 407
+            && attempt < 2
+            && !proxy_auth_hdrs.is_empty()
+            && let Some(next_auth) = solve_proxy_407_challenge(
+                proxy,
+                &authority,
+                &proxy_auth_hdrs,
+                &mut ntlm_type1_sent,
+            )?
+        {
+            auth_header = Some(next_auth);
+            h2_client = ready;
+            continue;
+        }
+
+        return Err(RcurlError::new(
+            CurlCode::Proxy,
+            format!("HTTP/2 CONNECT tunnel failed, response {code}"),
+        ));
+    }
+
+    Err(RcurlError::new(
+        CurlCode::Proxy,
+        "HTTP/2 proxy CONNECT authentication failed",
+    ))
+}
+
+type H3SendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type H3RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
+type H3SendFuture = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = (Box<H3SendStream>, std::result::Result<(), h3::error::StreamError>),
+            > + Send,
+    >,
+>;
+type H3FinishFuture =
+    Pin<Box<dyn std::future::Future<Output = std::result::Result<(), h3::error::StreamError>> + Send>>;
+
+enum H3WriteState {
+    Idle(Box<H3SendStream>),
+    Sending(H3SendFuture),
+    Finishing(H3FinishFuture),
+    Closed,
+}
+
+struct H3TunnelStream {
+    write_state: H3WriteState,
+    recv: H3RecvStream,
+    read_buf: Bytes,
+    eof: bool,
+    _endpoint: quinn::Endpoint,
+    _conn: quinn::Connection,
+    _send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    _driver_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for H3TunnelStream {
+    fn drop(&mut self) {
+        self._driver_task.abort();
+    }
+}
+
+impl H3TunnelStream {
+    fn poll_drive_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.write_state {
+            H3WriteState::Idle(_) | H3WriteState::Closed => Poll::Ready(Ok(())),
+            H3WriteState::Sending(fut) => match fut.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready((send, res)) => {
+                    self.write_state = H3WriteState::Idle(send);
+                    if let Err(e) = res {
+                        Poll::Ready(Err(io::Error::other(e)))
+                    } else {
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            },
+            H3WriteState::Finishing(fut) => match fut.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(res) => {
+                    self.write_state = H3WriteState::Closed;
+                    if let Err(e) = res {
+                        Poll::Ready(Err(io::Error::other(e)))
+                    } else {
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl AsyncRead for H3TunnelStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if !self.read_buf.is_empty() {
+                let n = buf.remaining().min(self.read_buf.len());
+                buf.put_slice(&self.read_buf[..n]);
+                self.read_buf.advance(n);
+                return Poll::Ready(Ok(()));
+            }
+            if self.eof {
+                return Poll::Ready(Ok(()));
+            }
+            match self.recv.poll_recv_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
+                Poll::Ready(Ok(None)) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(Some(mut chunk))) => {
+                    let copied = chunk.copy_to_bytes(chunk.remaining());
+                    if copied.is_empty() {
+                        continue;
+                    }
+                    self.read_buf = copied;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for H3TunnelStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.poll_drive_write(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let H3WriteState::Idle(mut send) =
+            std::mem::replace(&mut self.write_state, H3WriteState::Closed)
+        else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "HTTP/3 CONNECT tunnel closed",
+            )));
+        };
+        let chunk_len = buf.len().min(32768);
+        let chunk = Bytes::copy_from_slice(&buf[..chunk_len]);
+        let n = chunk.len();
+        let mut fut = Box::pin(async move {
+            let res = send.send_data(chunk).await;
+            (send, res)
+        });
+        match fut.as_mut().poll(cx) {
+            Poll::Ready((send, res)) => {
+                self.write_state = H3WriteState::Idle(send);
+                match res {
+                    Ok(()) => Poll::Ready(Ok(n)),
+                    Err(e) => Poll::Ready(Err(io::Error::other(e))),
+                }
+            }
+            Poll::Pending => {
+                self.write_state = H3WriteState::Sending(fut);
+                Poll::Ready(Ok(n))
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_drive_write(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_drive_write(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        if matches!(self.write_state, H3WriteState::Idle(_)) {
+            let H3WriteState::Idle(mut send) =
+                std::mem::replace(&mut self.write_state, H3WriteState::Closed)
+            else {
+                unreachable!()
+            };
+            let mut fut = Box::pin(async move { send.finish().await });
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(res) => {
+                    self.write_state = H3WriteState::Closed;
+                    return Poll::Ready(res.map_err(io::Error::other));
+                }
+                Poll::Pending => {
+                    self.write_state = H3WriteState::Finishing(fut);
+                    return Poll::Pending;
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+async fn http3_connect_tunnel(
+    proxy_addrs: &[SocketAddr],
+    proxy: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    connect_timeout: Duration,
+    tracer: &Tracer,
+    xfer_id: u64,
+    conn_id: u64,
+) -> Result<(
+    u16,
+    String,
+    H3TunnelStream,
+    SocketAddr,
+    SocketAddr,
+    Duration,
+    Arc<Mutex<TlsCapture>>,
+)> {
+    let connect_start = Instant::now();
+    let (endpoint, conn, remote_addr, proxy_tls_capture) = crate::http3::connect_quic_addrs(
+        proxy_addrs,
+        &proxy.host,
+        &proxy.tls,
+        connect_timeout,
+        tracer,
+        xfer_id,
+        conn_id,
+        true,
+    )
+    .await?;
+    let t_connect = connect_start.elapsed();
+    let local_addr = endpoint.local_addr().unwrap_or(remote_addr);
+
+    let quic_conn = h3_quinn::Connection::new(conn.clone());
+    let (mut driver, mut send_request) = h3::client::new(quic_conn)
+        .await
+        .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("HTTP/3 proxy init failed: {e}")))?;
+    let driver_task = tokio::spawn(async move {
+        let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let authority = format_authority(target_host, target_port);
+    crate::util::reject_crlf_nul(&authority, "proxy CONNECT authority")?;
+    let (mut auth_header, mut ntlm_type1_sent) = initial_proxy_connect_auth(proxy);
+
+    for attempt in 0..3 {
+        let req = build_connect_request(
+            "HTTP/3",
+            &authority,
+            auth_header.as_deref(),
+            proxy,
+            tracer,
+            xfer_id,
+            conn_id,
+        )?;
+        let mut req_stream = send_request
+            .send_request(req)
+            .await
+            .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("HTTP/3 CONNECT send failed: {e}")))?;
+        let resp = req_stream
+            .recv_response()
+            .await
+            .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("HTTP/3 CONNECT response failed: {e}")))?;
+        let (code, raw_hdrs, proxy_auth_hdrs) =
+            collect_connect_response_headers("HTTP/3", &resp, tracer, xfer_id, conn_id);
+
+        if (200..300).contains(&code) {
+            let (send, recv) = req_stream.split();
+            let tunnel = H3TunnelStream {
+                write_state: H3WriteState::Idle(Box::new(send)),
+                recv,
+                read_buf: Bytes::new(),
+                eof: false,
+                _endpoint: endpoint,
+                _conn: conn,
+                _send_request: send_request,
+                _driver_task: driver_task,
+            };
+            return Ok((
+                code,
+                raw_hdrs,
+                tunnel,
+                remote_addr,
+                local_addr,
+                t_connect,
+                proxy_tls_capture,
+            ));
+        }
+
+        if code == 407
+            && attempt < 2
+            && !proxy_auth_hdrs.is_empty()
+            && let Some(next_auth) = solve_proxy_407_challenge(
+                proxy,
+                &authority,
+                &proxy_auth_hdrs,
+                &mut ntlm_type1_sent,
+            )?
+        {
+            auth_header = Some(next_auth);
+            continue;
+        }
+
+        driver_task.abort();
+        return Err(RcurlError::new(
+            CurlCode::Proxy,
+            format!("HTTP/3 CONNECT tunnel failed, response {code}"),
+        ));
+    }
+
+    driver_task.abort();
+    Err(RcurlError::new(
+        CurlCode::Proxy,
+        "HTTP/3 proxy CONNECT authentication failed",
+    ))
 }
 
 async fn http_connect_handshake(
@@ -1534,31 +2232,8 @@ async fn http_connect_handshake(
     xfer_id: u64,
     conn_id: u64,
 ) -> Result<(u16, String)> {
-    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
-        format!("[{target_host}]:{target_port}")
-    } else {
-        format!("{target_host}:{target_port}")
-    };
-    let mut auth_header: Option<String> = None;
-    let mut ntlm_type1_sent = false;
-    if proxy.auth_preference == AuthPreference::Negotiate {
-        let svc = &proxy.host;
-        if let Ok(tok) = generate_spnego_token("HTTP", svc, None, false) {
-            auth_header = Some(tok);
-        }
-    } else if let Some(u) = &proxy.username {
-        let creds = parse_userpwd(&format!("{u}:{}", proxy.password.as_deref().unwrap_or("")));
-        match proxy.auth_preference {
-            AuthPreference::Ntlm => {
-                auth_header = Some(build_ntlm_type1("", ""));
-                ntlm_type1_sent = true;
-            }
-            AuthPreference::Digest => {}
-            _ => {
-                auth_header = Some(basic_auth_header(&creds));
-            }
-        }
-    }
+    let authority = format_authority(target_host, target_port);
+    let (mut auth_header, mut ntlm_type1_sent) = initial_proxy_connect_auth(proxy);
 
     for attempt in 0..3 {
         crate::util::reject_crlf_nul(&authority, "proxy CONNECT authority")?;
@@ -1591,55 +2266,18 @@ async fn http_connect_handshake(
         if (200..300).contains(&code) {
             return Ok((code, raw_hdrs));
         }
-        if code == 407 && attempt < 2 && !proxy_auth_hdrs.is_empty() {
-            let pref = pick_auth_from_challenges(
-                proxy_auth_hdrs.iter().map(String::as_str),
-                proxy.auth_preference,
-            );
-            if pref == Some(AuthPreference::Negotiate) {
-                let chal = proxy_auth_hdrs
-                    .iter()
-                    .find(|h| h.to_ascii_lowercase().starts_with("negotiate "))
-                    .and_then(|h| h.split_once(' ').map(|(_, v)| v.trim()));
-                if let Ok(tok) = generate_spnego_token("HTTP", &proxy.host, chal, false) {
-                    auth_header = Some(tok);
-                    continue;
-                }
-            }
-            if let Some(u) = &proxy.username {
-                let creds = parse_userpwd(&format!("{u}:{}", proxy.password.as_deref().unwrap_or("")));
-                match pref {
-                    Some(AuthPreference::Ntlm) => {
-                        if let Some(ntlm_chal) = proxy_auth_hdrs
-                            .iter()
-                            .find(|h| h.to_ascii_lowercase().starts_with("ntlm "))
-                        {
-                            auth_header = Some(build_ntlm_type3(ntlm_chal, &creds)?);
-                            continue;
-                        }
-                        if !ntlm_type1_sent {
-                            auth_header = Some(build_ntlm_type1("", ""));
-                            ntlm_type1_sent = true;
-                            continue;
-                        }
-                    }
-                    Some(AuthPreference::Digest) => {
-                        if let Some(digest_chal) = proxy_auth_hdrs
-                            .iter()
-                            .find(|h| h.to_ascii_lowercase().starts_with("digest"))
-                            && let Some(mut digest) = DigestChallenge::parse(digest_chal)
-                        {
-                            auth_header = Some(digest.build_authorization(&creds, "CONNECT", &authority, &[]));
-                            continue;
-                        }
-                    }
-                    Some(AuthPreference::Basic) => {
-                        auth_header = Some(basic_auth_header(&creds));
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
+        if code == 407
+            && attempt < 2
+            && !proxy_auth_hdrs.is_empty()
+            && let Some(next_auth) = solve_proxy_407_challenge(
+                proxy,
+                &authority,
+                &proxy_auth_hdrs,
+                &mut ntlm_type1_sent,
+            )?
+        {
+            auth_header = Some(next_auth);
+            continue;
         }
         return Err(RcurlError::new(
             CurlCode::Proxy,
@@ -1766,26 +2404,359 @@ async fn socks4_handshake(
     Ok(())
 }
 
+const RFC1961_VER: u8 = 1;
+const RFC1961_MTYP_AUTH: u8 = 1;
+const RFC1961_MTYP_PROT: u8 = 2;
+const RFC1961_MTYP_ENCAP: u8 = 3;
+const RFC1961_MTYP_ABORT: u8 = 0xFF;
+
+async fn write_rfc1961_msg<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    mtyp: u8,
+    payload: &[u8],
+) -> Result<()> {
+    let len = u16::try_from(payload.len())
+        .map_err(|_| RcurlError::new(CurlCode::Proxy, "SOCKS5 GSSAPI token exceeds 64 KiB"))?;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.push(RFC1961_VER);
+    frame.push(mtyp);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream
+        .write_all(&frame)
+        .await
+        .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("SOCKS5 GSSAPI write error: {e}")))
+}
+
+async fn read_rfc1961_msg<R: AsyncRead + Unpin>(stream: &mut R) -> Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 2];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("SOCKS5 GSSAPI read error: {e}")))?;
+    if hdr[0] != RFC1961_VER {
+        return Err(RcurlError::new(
+            CurlCode::Proxy,
+            format!("invalid SOCKS5 GSSAPI version {}", hdr[0]),
+        ));
+    }
+    if hdr[1] == RFC1961_MTYP_ABORT {
+        return Err(RcurlError::new(
+            CurlCode::Proxy,
+            "SOCKS5 GSSAPI authentication aborted by proxy",
+        ));
+    }
+    let mut len_be = [0u8; 2];
+    stream
+        .read_exact(&mut len_be)
+        .await
+        .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("SOCKS5 GSSAPI length read error: {e}")))?;
+    let len = u16::from_be_bytes(len_be) as usize;
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream
+            .read_exact(&mut payload)
+            .await
+            .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("SOCKS5 GSSAPI payload read error: {e}")))?;
+    }
+    Ok((hdr[1], payload))
+}
+
+/// Async stream wrapper implementing RFC 1961 section 5 per-message GSSAPI encapsulation.
+pub struct GssProtectedStream<S> {
+    inner: S,
+    session: Box<dyn GssSession>,
+    encrypt: bool,
+    rd_hdr: [u8; 4],
+    rd_hdr_pos: usize,
+    rd_body: Vec<u8>,
+    rd_body_pos: usize,
+    rd_plain: Vec<u8>,
+    rd_plain_pos: usize,
+    wr_frame: Vec<u8>,
+    wr_pos: usize,
+}
+
+impl<S> GssProtectedStream<S> {
+    pub fn new(inner: S, session: Box<dyn GssSession>, encrypt: bool) -> Self {
+        Self {
+            inner,
+            session,
+            encrypt,
+            rd_hdr: [0u8; 4],
+            rd_hdr_pos: 0,
+            rd_body: Vec::new(),
+            rd_body_pos: 0,
+            rd_plain: Vec::new(),
+            rd_plain_pos: 0,
+            wr_frame: Vec::new(),
+            wr_pos: 0,
+        }
+    }
+
+    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        while self.wr_pos < self.wr_frame.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.wr_frame[self.wr_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "SOCKS5 GSSAPI underlying write returned 0 bytes",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.wr_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            }
+        }
+        self.wr_frame.clear();
+        self.wr_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for GssProtectedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if this.rd_plain_pos < this.rd_plain.len() {
+                let avail = this.rd_plain.len() - this.rd_plain_pos;
+                let to_copy = avail.min(buf.remaining());
+                buf.put_slice(&this.rd_plain[this.rd_plain_pos..this.rd_plain_pos + to_copy]);
+                this.rd_plain_pos += to_copy;
+                if this.rd_plain_pos >= this.rd_plain.len() {
+                    this.rd_plain.clear();
+                    this.rd_plain_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            if this.rd_hdr_pos < 4 {
+                let mut tmp = ReadBuf::new(&mut this.rd_hdr[this.rd_hdr_pos..]);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let n = tmp.filled().len();
+                        if n == 0 {
+                            if this.rd_hdr_pos == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated SOCKS5 GSSAPI frame header",
+                            )));
+                        }
+                        this.rd_hdr_pos += n;
+                        if this.rd_hdr_pos == 4 {
+                            if this.rd_hdr[0] != RFC1961_VER || this.rd_hdr[1] != RFC1961_MTYP_ENCAP {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "unexpected SOCKS5 GSSAPI frame type {}.{}",
+                                        this.rd_hdr[0], this.rd_hdr[1]
+                                    ),
+                                )));
+                            }
+                            let len = u16::from_be_bytes([this.rd_hdr[2], this.rd_hdr[3]]) as usize;
+                            this.rd_body.resize(len, 0);
+                            this.rd_body_pos = 0;
+                        }
+                    }
+                }
+            }
+
+            if this.rd_hdr_pos == 4 {
+                while this.rd_body_pos < this.rd_body.len() {
+                    let mut tmp = ReadBuf::new(&mut this.rd_body[this.rd_body_pos..]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = tmp.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated SOCKS5 GSSAPI encapsulated payload",
+                                )));
+                            }
+                            this.rd_body_pos += n;
+                        }
+                    }
+                }
+                let (plain, _) = this
+                    .session
+                    .unwrap(&this.rd_body)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.message))?;
+                this.rd_hdr_pos = 0;
+                this.rd_body.clear();
+                this.rd_body_pos = 0;
+                this.rd_plain = plain;
+                this.rd_plain_pos = 0;
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for GssProtectedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.poll_flush_pending(cx)?.is_pending() {
+            return Poll::Pending;
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let chunk = &buf[..buf.len().min(16384)];
+        let encrypt = self.encrypt;
+        let wrapped = self
+            .session
+            .wrap(encrypt, chunk)
+            .map_err(|e| io::Error::other(e.message))?;
+        let len = u16::try_from(wrapped.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "wrapped GSSAPI token too large"))?;
+        self.wr_frame.reserve(4 + wrapped.len());
+        self.wr_frame.push(RFC1961_VER);
+        self.wr_frame.push(RFC1961_MTYP_ENCAP);
+        self.wr_frame.extend_from_slice(&len.to_be_bytes());
+        self.wr_frame.extend_from_slice(&wrapped);
+        self.wr_pos = 0;
+        let _ = self.poll_flush_pending(cx)?;
+        Poll::Ready(Ok(chunk.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_flush_pending(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_flush_pending(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Executes RFC 1961 SOCKS5 GSS-API subnegotiation and returns a protected stream if negotiated.
+pub async fn negotiate_socks5_gssapi_stream(
+    mut stream: BoxedStream,
+    mut session: Box<dyn GssSession>,
+    nec: bool,
+) -> Result<BoxedStream> {
+    let (tok, mut cont) = session.step(None)?;
+    write_rfc1961_msg(&mut stream, RFC1961_MTYP_AUTH, &tok).await?;
+
+    while cont {
+        let (mtyp, srv_tok) = read_rfc1961_msg(&mut stream).await?;
+        if mtyp != RFC1961_MTYP_AUTH {
+            return Err(RcurlError::new(
+                CurlCode::Proxy,
+                format!("unexpected SOCKS5 GSSAPI auth message type {mtyp}"),
+            ));
+        }
+        let (out_tok, next_cont) = session.step(Some(&srv_tok))?;
+        if !out_tok.is_empty() || next_cont {
+            write_rfc1961_msg(&mut stream, RFC1961_MTYP_AUTH, &out_tok).await?;
+        }
+        cont = next_cont;
+    }
+
+    let chosen_level = if nec {
+        write_rfc1961_msg(&mut stream, RFC1961_MTYP_PROT, &[0]).await?;
+        let (mtyp, reply) = read_rfc1961_msg(&mut stream).await?;
+        if mtyp != RFC1961_MTYP_PROT {
+            return Err(RcurlError::new(
+                CurlCode::Proxy,
+                format!("unexpected SOCKS5 GSSAPI protection reply type {mtyp}"),
+            ));
+        }
+        if reply.len() == 1 {
+            reply[0]
+        } else {
+            let (plain, _) = session.unwrap(&reply)?;
+            *plain.first().ok_or_else(|| {
+                RcurlError::new(CurlCode::Proxy, "empty SOCKS5 GSSAPI protection reply")
+            })?
+        }
+    } else {
+        let wrapped_req = session.wrap(false, &[0])?;
+        write_rfc1961_msg(&mut stream, RFC1961_MTYP_PROT, &wrapped_req).await?;
+        let (mtyp, reply) = read_rfc1961_msg(&mut stream).await?;
+        if mtyp != RFC1961_MTYP_PROT {
+            return Err(RcurlError::new(
+                CurlCode::Proxy,
+                format!("unexpected SOCKS5 GSSAPI protection reply type {mtyp}"),
+            ));
+        }
+        let (plain, _) = session.unwrap(&reply)?;
+        *plain.first().ok_or_else(|| {
+            RcurlError::new(CurlCode::Proxy, "empty SOCKS5 GSSAPI protection reply")
+        })?
+    };
+
+    match chosen_level {
+        0 => Ok(stream),
+        1 => Ok(Box::new(GssProtectedStream::new(stream, session, false))),
+        2 => Ok(Box::new(GssProtectedStream::new(stream, session, true))),
+        other => Err(RcurlError::new(
+            CurlCode::Proxy,
+            format!("unsupported SOCKS5 GSSAPI protection level {other}"),
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn socks5_handshake(
-    stream: &mut BoxedStream,
+    mut stream: BoxedStream,
     host: &str,
     port: u16,
     remote_dns: bool,
     username: Option<&str>,
     password: Option<&str>,
     socks5_basic: bool,
+    socks5_gssapi: bool,
+    socks5_gssapi_nec: bool,
+    proxy_host: &str,
+    proxy_service_name: &str,
+    delegate: bool,
     ip_pref: IpVersionPref,
     resolve_entries: &[ResolveEntry],
-) -> Result<()> {
+) -> Result<BoxedStream> {
     let has_auth = username.is_some() || password.is_some();
-    let methods: &[u8] = if socks5_basic && has_auth {
-        &[5, 1, 2]
-    } else if has_auth {
-        &[5, 2, 0, 2]
-    } else {
-        &[5, 1, 0]
-    };
+    let mut method_buf = [5u8, 0, 0, 0, 0];
+    let mut mcount = 0usize;
+    if socks5_gssapi {
+        method_buf[2 + mcount] = 1;
+        mcount += 1;
+    }
+    if !socks5_basic && (!socks5_gssapi || !has_auth) {
+        method_buf[2 + mcount] = 0;
+        mcount += 1;
+    }
+    if has_auth {
+        method_buf[2 + mcount] = 2;
+        mcount += 1;
+    }
+    if mcount == 0 {
+        method_buf[2] = 0;
+        mcount = 1;
+    }
+    method_buf[1] = mcount as u8;
+    let methods = &method_buf[..2 + mcount];
     stream
         .write_all(methods)
         .await
@@ -1801,7 +2772,24 @@ async fn socks5_handshake(
     if chosen[1] == 0xFF {
         return Err(RcurlError::new(CurlCode::Proxy, "SOCKS5 no acceptable auth method"));
     }
-    if chosen[1] == 2 {
+    if chosen[1] == 1 {
+        if !socks5_gssapi {
+            return Err(RcurlError::new(
+                CurlCode::Proxy,
+                "SOCKS5 server selected GSSAPI without --socks5-gssapi",
+            ));
+        }
+        let mut flags = GSS_C_MUTUAL_FLAG
+            | GSS_C_REPLAY_FLAG
+            | GSS_C_SEQUENCE_FLAG
+            | GSS_C_CONF_FLAG
+            | GSS_C_INTEG_FLAG;
+        if delegate {
+            flags |= GSS_C_DELEG_FLAG;
+        }
+        let gss = GssClientContext::new(proxy_service_name, proxy_host, false, flags)?;
+        stream = negotiate_socks5_gssapi_stream(stream, Box::new(gss), socks5_gssapi_nec).await?;
+    } else if chosen[1] == 2 {
         let u = username.unwrap_or("").as_bytes();
         let p = password.unwrap_or("").as_bytes();
         if u.len() > 255 || p.len() > 255 {
@@ -1895,7 +2883,7 @@ async fn socks5_handshake(
         .read_exact(&mut discard)
         .await
         .map_err(|e| RcurlError::new(CurlCode::Proxy, format!("SOCKS5 bind read error: {e}")))?;
-    Ok(())
+    Ok(stream)
 }
 
 fn default_port_for_scheme(scheme: &str) -> Option<u16> {

@@ -1,7 +1,9 @@
 use crate::error::{CurlCode, RcurlError, Result};
+use crate::http_pool::ResponseSink;
 use crate::net::connect_for_url;
 use crate::trace::Tracer;
 use crate::types::{HeaderItem, OperationConfig, TransferStats};
+use crate::ws::spawn_stdin_reader;
 use std::io::Read;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -215,6 +217,19 @@ pub async fn execute_telnet(
     tracer: &Tracer,
     stats: &mut TransferStats,
 ) -> Result<SimpleProtoResponse> {
+    execute_telnet_with_sink(url, cfg, upload_data, None, false, tracer, stats).await
+}
+
+/// Executes `telnet://` session, streaming output to `sink` and optional interactive stdin.
+pub async fn execute_telnet_with_sink(
+    url: &Url,
+    cfg: &OperationConfig,
+    upload_data: Option<&[u8]>,
+    mut sink: Option<&mut dyn ResponseSink>,
+    interactive_stdin: bool,
+    tracer: &Tracer,
+    stats: &mut TransferStats,
+) -> Result<SimpleProtoResponse> {
     let start = Instant::now();
     stats.scheme = "TELNET".to_string();
     stats.effective_url = url.to_string();
@@ -234,6 +249,10 @@ pub async fn execute_telnet(
     stats.remote_port = Some(conn.remote_port);
     stats.num_connects += 1;
 
+    if let Some(s) = sink.as_deref_mut() {
+        s.on_final_headers(200, "", &[], &stats.effective_url, stats)?;
+    }
+
     let mut ttype: Option<String> = None;
     let mut xdisploc: Option<String> = None;
     for opt in &cfg.telnet_options {
@@ -246,11 +265,13 @@ pub async fn execute_telnet(
         }
     }
 
+    let has_one_shot = upload_data.is_some() || !cfg.data_parts.is_empty();
     if let Some(up) = upload_data {
         conn.stream
             .write_all(up)
             .await
             .map_err(|e| RcurlError::new(CurlCode::SendError, format!("telnet send failed: {e}")))?;
+        stats.size_upload = up.len() as u64;
     } else if !cfg.data_parts.is_empty() {
         let joined = cfg
             .data_parts
@@ -262,6 +283,7 @@ pub async fn execute_telnet(
             .write_all(joined.as_bytes())
             .await
             .map_err(|e| RcurlError::new(CurlCode::SendError, format!("telnet send failed: {e}")))?;
+        stats.size_upload = joined.len() as u64;
     }
     let _ = conn.stream.flush().await;
 
@@ -277,98 +299,144 @@ pub async fn execute_telnet(
     const OPT_TTYPE: u8 = 24;
     const OPT_XDISPLOC: u8 = 35;
 
+    let mut stdin_rx = if interactive_stdin && !has_one_shot {
+        Some(spawn_stdin_reader())
+    } else {
+        None
+    };
+    let mut stdin_closed = stdin_rx.is_none();
+
     let mut out = Vec::new();
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
-    let max_wait = cfg.max_time.unwrap_or(Duration::from_secs(5));
-    let deadline = tokio::time::Instant::now() + max_wait;
+    let deadline = cfg.max_time.map(|d| tokio::time::Instant::now() + d);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     loop {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        let n = match tokio::time::timeout(rem, conn.stream.read(&mut tmp)).await {
-            Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                return Err(RcurlError::new(CurlCode::RecvError, format!("telnet recv failed: {e}")))
+        let sleep_fut = async {
+            if let Some(dl) = deadline {
+                tokio::time::sleep_until(dl).await;
+            } else {
+                std::future::pending::<()>().await;
             }
         };
-        buf.extend_from_slice(&tmp[..n]);
+        tokio::select! {
+            _ = &mut ctrl_c => break,
+            _ = sleep_fut => break,
+            in_opt = async {
+                match stdin_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if !stdin_closed => {
+                match in_opt {
+                    Some(bytes) if !bytes.is_empty() => {
+                        conn.stream.write_all(&bytes).await.map_err(|e| {
+                            RcurlError::new(CurlCode::SendError, format!("telnet send failed: {e}"))
+                        })?;
+                        let _ = conn.stream.flush().await;
+                        stats.size_upload += bytes.len() as u64;
+                    }
+                    Some(_) => {}
+                    None => stdin_closed = true,
+                }
+            }
+            read_res = conn.stream.read(&mut tmp) => {
+                let n = match read_res {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => {
+                        return Err(RcurlError::new(CurlCode::RecvError, format!("telnet recv failed: {e}")))
+                    }
+                };
+                buf.extend_from_slice(&tmp[..n]);
 
-        let mut i = 0;
-        let mut replies = Vec::new();
-        while i < buf.len() {
-            if buf[i] != IAC {
-                out.push(buf[i]);
-                i += 1;
-                continue;
-            }
-            if i + 1 >= buf.len() {
-                break;
-            }
-            let cmd = buf[i + 1];
-            match cmd {
-                IAC => {
-                    out.push(IAC);
-                    i += 2;
-                }
-                WILL | WONT | DO | DONT => {
-                    if i + 2 >= buf.len() {
+                let mut i = 0;
+                let mut replies = Vec::new();
+                let mut emit = Vec::new();
+                while i < buf.len() {
+                    if buf[i] != IAC {
+                        emit.push(buf[i]);
+                        i += 1;
+                        continue;
+                    }
+                    if i + 1 >= buf.len() {
                         break;
                     }
-                    let opt = buf[i + 2];
+                    let cmd = buf[i + 1];
                     match cmd {
-                        DO => {
-                            if (opt == OPT_TTYPE && ttype.is_some())
-                                || (opt == OPT_XDISPLOC && xdisploc.is_some())
-                                || opt == OPT_SGA
-                            {
-                                replies.extend_from_slice(&[IAC, WILL, opt]);
-                            } else {
-                                replies.extend_from_slice(&[IAC, WONT, opt]);
-                            }
+                        IAC => {
+                            emit.push(IAC);
+                            i += 2;
                         }
-                        WILL => {
-                            if opt == OPT_ECHO || opt == OPT_SGA {
-                                replies.extend_from_slice(&[IAC, DO, opt]);
-                            } else {
-                                replies.extend_from_slice(&[IAC, DONT, opt]);
+                        WILL | WONT | DO | DONT => {
+                            if i + 2 >= buf.len() {
+                                break;
                             }
+                            let opt = buf[i + 2];
+                            match cmd {
+                                DO => {
+                                    if (opt == OPT_TTYPE && ttype.is_some())
+                                        || (opt == OPT_XDISPLOC && xdisploc.is_some())
+                                        || opt == OPT_SGA
+                                    {
+                                        replies.extend_from_slice(&[IAC, WILL, opt]);
+                                    } else {
+                                        replies.extend_from_slice(&[IAC, WONT, opt]);
+                                    }
+                                }
+                                WILL => {
+                                    if opt == OPT_ECHO || opt == OPT_SGA {
+                                        replies.extend_from_slice(&[IAC, DO, opt]);
+                                    } else {
+                                        replies.extend_from_slice(&[IAC, DONT, opt]);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            i += 3;
                         }
-                        _ => {}
+                        SB => {
+                            let Some(rel_end) = buf[i + 2..].windows(2).position(|w| w == [IAC, SE]) else {
+                                break;
+                            };
+                            let sub_opt = buf.get(i + 2).copied().unwrap_or(0);
+                            if sub_opt == OPT_TTYPE && let Some(t) = &ttype {
+                                replies.extend_from_slice(&[IAC, SB, OPT_TTYPE, 0]);
+                                replies.extend_from_slice(t.as_bytes());
+                                replies.extend_from_slice(&[IAC, SE]);
+                            } else if sub_opt == OPT_XDISPLOC && let Some(x) = &xdisploc {
+                                replies.extend_from_slice(&[IAC, SB, OPT_XDISPLOC, 0]);
+                                replies.extend_from_slice(x.as_bytes());
+                                replies.extend_from_slice(&[IAC, SE]);
+                            }
+                            i += 2 + rel_end + 2;
+                        }
+                        _ => i += 2,
                     }
-                    i += 3;
                 }
-                SB => {
-                    let Some(rel_end) = buf[i + 2..].windows(2).position(|w| w == [IAC, SE]) else {
-                        break;
-                    };
-                    let sub_opt = buf.get(i + 2).copied().unwrap_or(0);
-                    if sub_opt == OPT_TTYPE && let Some(t) = &ttype {
-                        replies.extend_from_slice(&[IAC, SB, OPT_TTYPE, 0]);
-                        replies.extend_from_slice(t.as_bytes());
-                        replies.extend_from_slice(&[IAC, SE]);
-                    } else if sub_opt == OPT_XDISPLOC && let Some(x) = &xdisploc {
-                        replies.extend_from_slice(&[IAC, SB, OPT_XDISPLOC, 0]);
-                        replies.extend_from_slice(x.as_bytes());
-                        replies.extend_from_slice(&[IAC, SE]);
+                buf.drain(..i);
+                if !emit.is_empty() {
+                    stats.size_download += emit.len() as u64;
+                    stats.size_delivered += emit.len() as u64;
+                    if let Some(s) = sink.as_deref_mut() {
+                        s.write_body(&emit, true)?;
+                    } else {
+                        out.extend_from_slice(&emit);
                     }
-                    i += 2 + rel_end + 2;
                 }
-                _ => i += 2,
+                if !replies.is_empty() {
+                    let _ = conn.stream.write_all(&replies).await;
+                    let _ = conn.stream.flush().await;
+                }
             }
-        }
-        buf.drain(..i);
-        if !replies.is_empty() {
-            let _ = conn.stream.write_all(&replies).await;
-            let _ = conn.stream.flush().await;
         }
     }
 
-    stats.size_download = out.len() as u64;
-    stats.size_delivered = out.len() as u64;
+    if let Some(s) = sink {
+        s.finish(None, &stats.effective_url)?;
+    }
     stats.time_total = start.elapsed();
 
     Ok(SimpleProtoResponse {
@@ -739,6 +807,18 @@ pub async fn execute_mqtt(
     tracer: &Tracer,
     stats: &mut TransferStats,
 ) -> Result<SimpleProtoResponse> {
+    execute_mqtt_with_sink(url, cfg, upload_data, None, tracer, stats).await
+}
+
+/// Executes `mqtt://` and `mqtts://`, streaming subscribed `PUBLISH` messages directly to `sink`.
+pub async fn execute_mqtt_with_sink(
+    url: &Url,
+    cfg: &OperationConfig,
+    upload_data: Option<&[u8]>,
+    mut sink: Option<&mut dyn ResponseSink>,
+    tracer: &Tracer,
+    stats: &mut TransferStats,
+) -> Result<SimpleProtoResponse> {
     let start = Instant::now();
     stats.scheme = url.scheme().to_ascii_uppercase();
     stats.effective_url = url.to_string();
@@ -812,6 +892,10 @@ pub async fn execute_mqtt(
         ));
     }
 
+    if let Some(s) = sink.as_deref_mut() {
+        s.on_final_headers(200, "", &[], &stats.effective_url, stats)?;
+    }
+
     let mut out = Vec::new();
     if let Some(payload) = pub_payload {
         let pub_pkt = build_mqtt_publish(&topic, &payload);
@@ -830,34 +914,49 @@ pub async fn execute_mqtt(
             .map_err(|e| RcurlError::new(CurlCode::SendError, format!("MQTT SUBSCRIBE error: {e}")))?;
         let _ = conn.stream.flush().await;
 
-        let wait = cfg.max_time.unwrap_or(Duration::from_secs(5));
-        let deadline = tokio::time::Instant::now() + wait;
+        let deadline = cfg.max_time.map(|d| tokio::time::Instant::now() + d);
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
         loop {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(rem, read_mqtt_packet(&mut conn.stream)).await {
-                Ok(Ok((ptype, payload))) => {
-                    match ptype & 0xF0 {
-                        0x90 => {} // SUBACK
-                        0x30 => {
-                            // PUBLISH payload (matches curl lib/mqtt.c raw publish remaining bytes)
-                            out.extend_from_slice(&payload);
-                            break;
+            let sleep_fut = async {
+                if let Some(dl) = deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = &mut ctrl_c => break,
+                _ = sleep_fut => break,
+                pkt_res = read_mqtt_packet(&mut conn.stream) => {
+                    match pkt_res {
+                        Ok((ptype, payload)) => {
+                            match ptype & 0xF0 {
+                                0x90 => {} // SUBACK
+                                0x30 => {
+                                    stats.size_download += payload.len() as u64;
+                                    stats.size_delivered += payload.len() as u64;
+                                    if let Some(s) = sink.as_deref_mut() {
+                                        s.write_body(&payload, true)?;
+                                    } else {
+                                        out.extend_from_slice(&payload);
+                                    }
+                                }
+                                0xE0 => break, // DISCONNECT
+                                _ => {}
+                            }
                         }
-                        0xE0 => break, // DISCONNECT
-                        _ => {}
+                        Err(_) => break,
                     }
                 }
-                Ok(Err(_)) | Err(_) => break,
             }
         }
         let _ = conn.stream.write_all(&[0xE0, 0x00]).await;
     }
 
-    stats.size_download = out.len() as u64;
-    stats.size_delivered = out.len() as u64;
+    if let Some(s) = sink {
+        s.finish(None, &stats.effective_url)?;
+    }
     stats.time_total = start.elapsed();
 
     Ok(SimpleProtoResponse {

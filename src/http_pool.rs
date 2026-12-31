@@ -146,6 +146,12 @@ fn hash_net(cfg: &OperationConfig) -> u64 {
     cfg.doh_cert_status.hash(&mut h);
     cfg.tcp_nodelay.hash(&mut h);
     cfg.no_keepalive.hash(&mut h);
+    cfg.socks5_basic.hash(&mut h);
+    cfg.socks5_gssapi.hash(&mut h);
+    cfg.socks5_gssapi_nec.hash(&mut h);
+    cfg.proxy_service_name.hash(&mut h);
+    cfg.proxy_http2.hash(&mut h);
+    cfg.proxy_http3.hash(&mut h);
     for r in &cfg.resolve {
         r.force.hash(&mut h);
         r.host.hash(&mut h);

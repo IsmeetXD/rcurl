@@ -312,3 +312,25 @@ pub fn normalize_url_with_default_scheme(
     };
     format!("{guessed}://{raw}")
 }
+
+/// Normalizes an internationalized domain name (IDN) to lowercase ASCII punycode (UTS #46),
+/// preserving bracket-stripped IP literals and zone suffixes cleanly.
+pub fn normalize_domain_ascii(host: &str) -> String {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let ip_base = trimmed.split('%').next().unwrap_or(trimmed);
+    if ip_base.parse::<std::net::IpAddr>().is_ok() {
+        return trimmed.to_ascii_lowercase();
+    }
+    let stripped_dot = trimmed.trim_end_matches('.');
+    let trailing = if trimmed.ends_with('.') && !stripped_dot.is_empty() {
+        "."
+    } else {
+        ""
+    };
+    let ascii = idna::domain_to_ascii(stripped_dot)
+        .unwrap_or_else(|_| stripped_dot.to_ascii_lowercase());
+    format!("{}{}", ascii.to_ascii_lowercase(), trailing)
+}

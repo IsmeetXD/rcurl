@@ -414,6 +414,8 @@ pub struct OperationConfig {
     // Additional Proxy / TLS / Network options
     pub ftp_pasv: bool,
     pub socks5_basic: bool,
+    pub socks5_gssapi: bool,
+    pub socks5_gssapi_nec: bool,
     pub service_name: Option<String>,
     pub proxy_service_name: Option<String>,
     pub tcp_fastopen: bool,
@@ -429,6 +431,7 @@ pub struct OperationConfig {
     pub test_duphandle: bool,
     pub test_event: bool,
     pub proxy_http2: bool,
+    pub proxy_http3: bool,
     pub tls_auth_type: Option<String>,
     pub tls_user: Option<String>,
     pub tls_password: Option<String>,
@@ -630,6 +633,8 @@ impl Default for OperationConfig {
             compressed_ssh: false,
             ftp_pasv: true,
             socks5_basic: false,
+            socks5_gssapi: false,
+            socks5_gssapi_nec: false,
             service_name: None,
             proxy_service_name: None,
             tcp_fastopen: false,
@@ -645,6 +650,7 @@ impl Default for OperationConfig {
             test_duphandle: false,
             test_event: false,
             proxy_http2: false,
+            proxy_http3: false,
             tls_auth_type: None,
             tls_user: None,
             tls_password: None,
@@ -655,6 +661,34 @@ impl Default for OperationConfig {
             proxy_ssl_auto_client_cert: false,
             pause: Arc::new(PauseState::default()),
             callbacks: None,
+        }
+    }
+}
+
+impl OperationConfig {
+    /// Returns a `TlsConfig` synchronized with top-level operation TLS overrides.
+    pub fn effective_tls(&self) -> std::borrow::Cow<'_, TlsConfig> {
+        if (self.ssl_sessions.is_some() && self.tls.ssl_sessions.is_none())
+            || (self.ssl_auto_client_cert && !self.tls.auto_client_cert)
+            || (self.ssl_no_revoke && !self.tls.ssl_no_revoke)
+            || (self.ssl_revoke_best_effort && !self.tls.revoke_best_effort)
+        {
+            let mut t = self.tls.clone();
+            if t.ssl_sessions.is_none() {
+                t.ssl_sessions = self.ssl_sessions.clone();
+            }
+            if self.ssl_auto_client_cert {
+                t.auto_client_cert = true;
+            }
+            if self.ssl_no_revoke {
+                t.ssl_no_revoke = true;
+            }
+            if self.ssl_revoke_best_effort {
+                t.revoke_best_effort = true;
+            }
+            std::borrow::Cow::Owned(t)
+        } else {
+            std::borrow::Cow::Borrowed(&self.tls)
         }
     }
 }

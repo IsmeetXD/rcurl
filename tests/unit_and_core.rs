@@ -5,14 +5,20 @@ use rcurl::auth::{
 use rcurl::cli::{CliAction, parse_cli_args};
 use rcurl::config::{expand_variables, expand_variables_checked, parse_config_file, set_variable};
 use rcurl::cookie::CookieJar;
+use rcurl::dns::build_dns_query;
 use rcurl::error::CurlCode;
 use rcurl::hsts::HstsCache;
+use rcurl::libcurl_gen::generate_libcurl_c_ops;
 use rcurl::mime::{build_multipart_body, parse_form_arg};
-use rcurl::tls::{extract_spki_from_cert_der, verify_ocsp_der, verify_pinned_pubkey};
-use rcurl::types::{AuthPreference, DataPartKind, TraceMode};
+use rcurl::tls::{
+    build_client_config, extract_spki_from_cert_der, infer_sig_schemes_for_cert, verify_ocsp_der,
+    verify_pinned_pubkey,
+};
+use rcurl::types::{AuthPreference, DataPartKind, TlsConfig, TraceMode};
 use rcurl::urlglob::expand_url_glob;
 use rcurl::util::{
-    QuotePhase, parse_byte_size, parse_quote_command, parse_transfer_rate, reject_crlf_nul,
+    QuotePhase, normalize_domain_ascii, parse_byte_size, parse_quote_command, parse_transfer_rate,
+    reject_crlf_nul,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -405,4 +411,231 @@ fn cli_config_util_sigv4_and_ocsp_parity() {
     assert!(verify_ocsp_der(&build_ocsp_der(0x81, 0)).is_err());
     assert!(verify_ocsp_der(&build_ocsp_der(0x82, 0)).is_err());
     assert!(verify_ocsp_der(&build_ocsp_der(0x80, 2)).is_err());
+}
+
+#[test]
+fn psl_idn_libcurl_manual_and_version_parity() {
+    // 1. Full PSL enforcement for cookies
+    let mut jar = CookieJar::default();
+    jar.parse_set_cookie("bad1=1; Domain=github.io", &Url::parse("https://app.github.io/").unwrap());
+    jar.parse_set_cookie("bad2=1; Domain=s3.amazonaws.com", &Url::parse("https://b.s3.amazonaws.com/").unwrap());
+    jar.parse_set_cookie("bad3=1; Domain=co.uk", &Url::parse("https://foo.co.uk/").unwrap());
+    assert!(jar.is_empty());
+
+    // Host equal to a public suffix stores host-only cookie (not tailmatch to subdomains)
+    jar.parse_set_cookie("root=1; Domain=github.io", &Url::parse("https://github.io/").unwrap());
+    assert_eq!(
+        jar.cookie_header_for(&Url::parse("https://github.io/").unwrap()).as_deref(),
+        Some("root=1")
+    );
+    assert_eq!(
+        jar.cookie_header_for(&Url::parse("https://evil.github.io/").unwrap()),
+        None
+    );
+
+    // Registrable domain allows subdomain tailmatch
+    jar.parse_set_cookie("ok=2; Domain=example.com", &Url::parse("https://a.example.com/").unwrap());
+    assert_eq!(
+        jar.cookie_header_for(&Url::parse("https://b.example.com/").unwrap()).as_deref(),
+        Some("ok=2")
+    );
+
+    // 2. IDN normalization across DNS, HSTS, Cookies, --resolve, and --connect-to
+    assert_eq!(normalize_domain_ascii("münchen.de"), "xn--mnchen-3ya.de");
+    let q = build_dns_query("münchen.de", 1, 0x1234);
+    assert!(q.windows(19).any(|w| w == b"\x0exn--mnchen-3ya\x02de\x00"));
+
+    let mut hsts = HstsCache::default();
+    hsts.parse_header("münchen.de", "max-age=3600");
+    let mut idn_url = Url::parse("http://münchen.de/test").unwrap();
+    assert!(hsts.maybe_upgrade_url(&mut idn_url));
+    assert_eq!(idn_url.scheme(), "https");
+
+    let mut idn_jar = CookieJar::default();
+    idn_jar.parse_set_cookie("idn=yes", &Url::parse("https://münchen.de/").unwrap());
+    assert_eq!(
+        idn_jar.cookie_header_for(&Url::parse("https://xn--mnchen-3ya.de/").unwrap()).as_deref(),
+        Some("idn=yes")
+    );
+
+    // 3. Complete --libcurl generation across multi-ops, mime, proxy, TLS, and output file
+    let dir = tempdir().unwrap();
+    let out_c = dir.path().join("gen.c");
+    let CliAction::Run(g) = parse_cli_args(&[
+        "-q".to_string(),
+        "-F".to_string(),
+        "field=val".to_string(),
+        "-x".to_string(),
+        "http://proxy.local:8080".to_string(),
+        "--cacert".to_string(),
+        "/tmp/ca.pem".to_string(),
+        "--pinnedpubkey".to_string(),
+        "sha256//abc".to_string(),
+        "-m".to_string(),
+        "5".to_string(),
+        "-L".to_string(),
+        "-o".to_string(),
+        "/tmp/resp.bin".to_string(),
+        "https://example.org/a".to_string(),
+        "-:".to_string(),
+        "-d".to_string(),
+        "x=1".to_string(),
+        "https://example.org/b".to_string(),
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    generate_libcurl_c_ops(&g.operations, &out_c).unwrap();
+    let c_src = fs::read_to_string(&out_c).unwrap();
+    for needle in [
+        "curl_mime_init",
+        "CURLOPT_MIMEPOST",
+        "CURLOPT_PROXY",
+        "CURLOPT_CAINFO",
+        "CURLOPT_PINNEDPUBLICKEY",
+        "CURLOPT_TIMEOUT_MS",
+        "CURLOPT_FOLLOWLOCATION",
+        "fopen(\"/tmp/resp.bin\", \"wb\")",
+        "curl_easy_reset(hnd);",
+        "CURLOPT_POSTFIELDS",
+    ] {
+        assert!(c_src.contains(needle), "missing {needle} in:\n{c_src}");
+    }
+
+    // 4. --version includes IDN & PSL; --manual includes full sections
+    let CliAction::ExitOk(ver) = parse_cli_args(&["--version".to_string()]).unwrap() else {
+        panic!("expected ExitOk");
+    };
+    assert!(ver.contains("IDN") && ver.contains("PSL"), "ver={ver}");
+    let CliAction::ExitOk(man) = parse_cli_args(&["-M".to_string()]).unwrap() else {
+        panic!("expected ExitOk");
+    };
+    for sec in ["RCURL(1)", "SYNOPSIS", "ENVIRONMENT", "EXIT STATUS", "--http3", "--mail-from"] {
+        assert!(man.contains(sec), "missing manual section {sec}");
+    }
+}
+
+#[test]
+fn proxy_http3_socks5_gssapi_cli_and_keychain_helpers() {
+    // 1. CLI parsing for --socks5-gssapi, --socks5-gssapi-nec, --socks5-gssapi-service, --proxy-http3, and proxy TLS flags
+    let CliAction::Run(g) = parse_cli_args(&[
+        "-q".to_string(),
+        "-x".to_string(),
+        "https://proxy.local:443".to_string(),
+        "--proxy-http3".to_string(),
+        "--socks5-gssapi".to_string(),
+        "--socks5-gssapi-nec".to_string(),
+        "--socks5-gssapi-service".to_string(),
+        "customrcmd".to_string(),
+        "--proxy-ssl-revoke-best-effort".to_string(),
+        "--proxy-ssl-auto-client-cert".to_string(),
+        "--ssl-revoke-best-effort".to_string(),
+        "--ssl-auto-client-cert".to_string(),
+        "https://example.org/".to_string(),
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    let op = &g.operations[0];
+    assert!(op.proxy_http3);
+    assert!(op.socks5_gssapi);
+    assert!(op.socks5_gssapi_nec);
+    assert_eq!(op.proxy_service_name.as_deref(), Some("customrcmd"));
+    assert!(op.ssl_revoke_best_effort);
+    assert!(op.ssl_auto_client_cert);
+    let p = op.proxy.as_ref().unwrap();
+    assert!(p.tls.revoke_best_effort);
+    assert!(p.tls.auto_client_cert);
+
+    // 1b. Proxy TLS options passed before -x must survive merge_proxy, and --libcurl emits them cleanly
+    let CliAction::Run(g_before) = parse_cli_args(&[
+        "-q".to_string(),
+        "--proxy-ssl-revoke-best-effort".to_string(),
+        "--proxy-ssl-auto-client-cert".to_string(),
+        "--proxy-cacert".to_string(),
+        "/tmp/proxy-ca.pem".to_string(),
+        "--proxy-http2".to_string(),
+        "--socks5-gssapi".to_string(),
+        "--socks5-gssapi-nec".to_string(),
+        "--socks5-gssapi-service".to_string(),
+        "rcmdtest".to_string(),
+        "--ssl-revoke-best-effort".to_string(),
+        "--ssl-auto-client-cert".to_string(),
+        "-x".to_string(),
+        "https://proxy.local:443".to_string(),
+        "https://example.org/".to_string(),
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    let merged_p = g_before.operations[0].proxy.as_ref().unwrap();
+    assert!(merged_p.tls.revoke_best_effort);
+    assert!(merged_p.tls.auto_client_cert);
+    assert_eq!(
+        merged_p.tls.cacert.as_deref(),
+        Some(std::path::Path::new("/tmp/proxy-ca.pem"))
+    );
+
+    let lib_dir = tempdir().unwrap();
+    let lib_c = lib_dir.path().join("opts.c");
+    generate_libcurl_c_ops(&g_before.operations, &lib_c).unwrap();
+    let lib_src = fs::read_to_string(&lib_c).unwrap();
+    for needle in [
+        "CURLOPT_SSL_OPTIONS",
+        "CURLOPT_PROXYTYPE, (long)CURLPROXY_HTTPS2",
+        "CURLOPT_SOCKS5_AUTH, (long)CURLAUTH_GSSAPI",
+        "CURLOPT_SOCKS5_GSSAPI_NEC, 1L",
+        "CURLOPT_PROXY_SERVICE_NAME, \"rcmdtest\"",
+    ] {
+        assert!(lib_src.contains(needle), "missing {needle} in:\n{lib_src}");
+    }
+
+    let CliAction::ExitOk(help_tls) =
+        parse_cli_args(&["-h".to_string(), "tls".to_string()]).unwrap()
+    else {
+        panic!("expected help");
+    };
+    assert!(help_tls.contains("--ssl-auto-client-cert"));
+    let CliAction::ExitOk(help_proxy) =
+        parse_cli_args(&["-h".to_string(), "proxy".to_string()]).unwrap()
+    else {
+        panic!("expected help");
+    };
+    assert!(help_proxy.contains("--proxy-http3") && help_proxy.contains("--socks5-gssapi"));
+
+    // 2. SPKI -> TLS SignatureScheme inference for ECDSA P-256 and P-384
+    let kp256 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert256 = rcgen::CertificateParams::new(vec!["p256.local".to_string()])
+        .unwrap()
+        .self_signed(&kp256)
+        .unwrap();
+    let (alg256, schemes256) = infer_sig_schemes_for_cert(cert256.der()).unwrap();
+    assert_eq!(alg256, rustls::SignatureAlgorithm::ECDSA);
+    assert_eq!(schemes256, vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]);
+
+    let kp384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let cert384 = rcgen::CertificateParams::new(vec!["p384.local".to_string()])
+        .unwrap()
+        .self_signed(&kp384)
+        .unwrap();
+    let (alg384, schemes384) = infer_sig_schemes_for_cert(cert384.der()).unwrap();
+    assert_eq!(alg384, rustls::SignatureAlgorithm::ECDSA);
+    assert_eq!(schemes384, vec![rustls::SignatureScheme::ECDSA_NISTP384_SHA384]);
+
+    // 3. Keychain missing label error vs --ssl-auto-client-cert non-blocking config on macOS
+    #[cfg(target_os = "macos")]
+    {
+        let missing_tls = TlsConfig {
+            client_cert: Some("rcurl-missing-keychain-identity-zzz".into()),
+            ..TlsConfig::default()
+        };
+        let err = build_client_config(&missing_tls, vec![], Default::default()).unwrap_err();
+        assert_eq!(err.code, CurlCode::SslCertProblem);
+
+        let auto_tls = TlsConfig {
+            auto_client_cert: true,
+            ..TlsConfig::default()
+        };
+        assert!(build_client_config(&auto_tls, vec![], Default::default()).is_ok());
+    }
 }

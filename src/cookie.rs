@@ -1,10 +1,19 @@
 use crate::error::{CurlCode, RcurlError, Result};
-use crate::util::write_file_with_parents;
+use crate::util::{normalize_domain_ascii, write_file_with_parents};
+use publicsuffix::{List as PslList, Psl};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+static PSL_DATA: &str = include_str!("data/public_suffix_list.dat");
+static PSL_LIST: OnceLock<PslList> = OnceLock::new();
+
+fn public_suffix_list() -> &'static PslList {
+    PSL_LIST.get_or_init(|| PSL_DATA.parse::<PslList>().unwrap_or_default())
+}
 
 #[derive(Debug, Clone)]
 pub struct Cookie {
@@ -70,7 +79,7 @@ impl CookieJar {
             if fields.len() < 7 {
                 continue;
             }
-            let domain = fields[0].trim_start_matches('.').to_ascii_lowercase();
+            let domain = normalize_domain_ascii(fields[0].trim_start_matches('.'));
             let tailmatch = fields[1].eq_ignore_ascii_case("TRUE");
             let path = if fields[2].is_empty() {
                 "/".to_string()
@@ -108,7 +117,7 @@ impl CookieJar {
         let Some(host) = url.host_str() else {
             return;
         };
-        let host_lower = host.to_ascii_lowercase();
+        let host_lower = normalize_domain_ascii(host);
         let mut parts = header_val.split(';');
         let Some(nv) = parts.next() else {
             return;
@@ -145,17 +154,17 @@ impl CookieJar {
                 let k = k.trim();
                 let v = v.trim();
                 if k.eq_ignore_ascii_case("domain") {
-                    let dom = v.trim_start_matches('.').to_ascii_lowercase();
-                    if !dom.is_empty()
-                        && !is_public_suffix_domain(&dom, &host_lower)
-                        && domain_matches(&dom, true, &host_lower)
-                    {
-                        domain = dom;
-                        tailmatch = true;
-                        has_domain_attr = true;
-                    } else {
+                    let dom = normalize_domain_ascii(v.trim_start_matches('.'));
+                    if dom.is_empty() || !domain_matches(&dom, true, &host_lower) {
                         return;
                     }
+                    if is_public_suffix_domain(&dom, &host_lower) {
+                        return;
+                    }
+                    domain = dom;
+                    // RFC 6265 §5.3 step 5: if host itself equals a public suffix, store as host-only.
+                    tailmatch = !is_exact_public_suffix(&domain);
+                    has_domain_attr = true;
                 } else if k.eq_ignore_ascii_case("path") {
                     if v.starts_with('/') {
                         path = v.to_string();
@@ -235,7 +244,7 @@ impl CookieJar {
         }
 
         if let Some(host) = url.host_str() {
-            let host_lower = host.to_ascii_lowercase();
+            let host_lower = normalize_domain_ascii(host);
             let req_path = if url.path().is_empty() { "/" } else { url.path() };
             let is_https = matches!(url.scheme(), "https" | "wss");
             let is_http = matches!(url.scheme(), "http" | "https" | "ws" | "wss");
@@ -323,37 +332,24 @@ impl CookieJar {
     }
 }
 
+fn is_exact_public_suffix(dom: &str) -> bool {
+    let clean = dom.trim_end_matches('.');
+    if clean.is_empty() || clean.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if !clean.contains('.') {
+        return true;
+    }
+    let list = public_suffix_list();
+    list.suffix(clean.as_bytes())
+        .is_some_and(|s| s.is_known() && s.as_bytes() == clean.as_bytes())
+}
+
 fn is_public_suffix_domain(dom: &str, host_lower: &str) -> bool {
     if dom == host_lower || dom.parse::<IpAddr>().is_ok() {
         return false;
     }
-    if !dom.contains('.') {
-        return true;
-    }
-    matches!(
-        dom,
-        "co.uk"
-            | "org.uk"
-            | "ac.uk"
-            | "gov.uk"
-            | "com.au"
-            | "net.au"
-            | "org.au"
-            | "edu.au"
-            | "co.jp"
-            | "ne.jp"
-            | "or.jp"
-            | "co.in"
-            | "com.br"
-            | "com.cn"
-            | "com.mx"
-            | "co.nz"
-            | "co.za"
-            | "com.tw"
-            | "co.kr"
-            | "com.sg"
-            | "com.hk"
-    )
+    is_exact_public_suffix(dom)
 }
 
 fn default_cookie_path(uri_path: &str) -> String {

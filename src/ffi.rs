@@ -427,12 +427,14 @@ pub unsafe extern "C" fn curl_version_info(_stamp: c_int) -> *mut CurlVersionInf
         b"HTTP2\0",
         b"HTTP3\0",
         b"HTTPS-proxy\0",
+        b"IDN\0",
         b"IPv6\0",
         b"Largefile\0",
         b"libz\0",
         b"brotli\0",
         b"zstd\0",
         b"NTLM\0",
+        b"PSL\0",
         b"SPNEGO\0",
         b"SSL\0",
         b"threadsafe\0",
@@ -478,8 +480,10 @@ pub unsafe extern "C" fn curl_version_info(_stamp: c_int) -> *mut CurlVersionInf
                 | (1 << 7)
                 | (1 << 8)
                 | (1 << 9)
+                | (1 << 10)
                 | (1 << 16)
                 | (1 << 19)
+                | (1 << 20)
                 | (1 << 21)
                 | (1 << 22)
                 | (1 << 23)
@@ -494,7 +498,7 @@ pub unsafe extern "C" fn curl_version_info(_stamp: c_int) -> *mut CurlVersionInf
             protocols: p_ptrs,
             ares: ptr::null(),
             ares_num: 0,
-            libidn: ptr::null(),
+            libidn: c"idna/1.1".as_ptr(),
             iconv_ver_num: 0,
             libssh_version: c"russh/0.66".as_ptr(),
             brotli_ver_num: 0,
@@ -2393,6 +2397,10 @@ pub unsafe extern "C" fn rcurl_easy_setopt_long(
                 5 => ProxyKind::Socks5,
                 6 => ProxyKind::Socks4a,
                 7 => ProxyKind::Socks5h,
+                3 => {
+                    h.config.proxy_http2 = true;
+                    ProxyKind::Https
+                }
                 2 => ProxyKind::Https,
                 _ => ProxyKind::Http,
             };
@@ -2484,7 +2492,7 @@ pub unsafe extern "C" fn rcurl_easy_setopt_long(
         }
         172 => h.certinfo_enabled = yes,
         178 => h.config.tftp_blksize = val.max(8) as u16,
-        180 => {} // CURLOPT_SOCKS5_GSSAPI_NEC
+        180 => h.config.socks5_gssapi_nec = yes,
         181 => h.config.proto_spec = Some(proto_bitmask_to_spec(val)),
         182 => h.config.proto_redir_spec = Some(proto_bitmask_to_spec(val)),
         188 => h.config.ftp_pret = yes,
@@ -2506,10 +2514,13 @@ pub unsafe extern "C" fn rcurl_easy_setopt_long(
             let no_rev = (val & (1 << 1)) != 0;
             let best_eff = (val & (1 << 3)) != 0;
             let native = (val & (1 << 4)) != 0;
+            let auto_cert = (val & (1 << 5)) != 0;
             h.config.ssl_no_revoke = no_rev;
             h.config.tls.ssl_no_revoke = no_rev;
             h.config.ssl_revoke_best_effort = best_eff;
             h.config.tls.revoke_best_effort = best_eff;
+            h.config.ssl_auto_client_cert = auto_cert;
+            h.config.tls.auto_client_cert = auto_cert;
             if native {
                 h.config.tls.ca_native = true;
             }
@@ -2536,12 +2547,16 @@ pub unsafe extern "C" fn rcurl_easy_setopt_long(
             let p_tls = &mut ensure_proxy(h).tls;
             p_tls.ssl_no_revoke = (val & (1 << 1)) != 0;
             p_tls.revoke_best_effort = (val & (1 << 3)) != 0;
+            p_tls.auto_client_cert = (val & (1 << 5)) != 0;
             if (val & (1 << 4)) != 0 {
                 p_tls.ca_native = true;
             }
         }
         265 => ensure_proxy(h).suppress_connect_headers = yes,
-        267 => {} // CURLOPT_SOCKS5_AUTH
+        267 => {
+            h.config.socks5_basic = (val & 1) != 0;
+            h.config.socks5_gssapi = (val & 4) != 0;
+        }
         268 => h.config.compressed_ssh = yes,
         271 => h.config.happy_eyeballs_timeout_ms = val.max(0) as u64,
         274 => h.config.haproxy_protocol = yes,
@@ -2597,7 +2612,7 @@ pub unsafe extern "C" fn rcurl_easy_setopt_long(
             });
         }
         333 => {} // CURLOPT_HTTP_PRIO
-        _ => {}
+        _ => return CurlCode::UnknownOption.code(),
     }
     CurlCode::Ok.code()
 }
@@ -2620,7 +2635,7 @@ pub unsafe extern "C" fn rcurl_easy_setopt_offt(
         30145 => h.config.max_send_speed = if val > 0 { Some(val as u64) } else { None },
         30146 => h.config.limit_rate = if val > 0 { Some(val as u64) } else { None },
         30270 => h.config.time_cond_secs = Some(val),
-        _ => {}
+        _ => return CurlCode::UnknownOption.code(),
     }
     CurlCode::Ok.code()
 }
@@ -3109,7 +3124,7 @@ pub unsafe extern "C" fn rcurl_easy_setopt_ptr(
         40297 => ensure_proxy(h).tls.issuer_cert_blob = unsafe { blob_to_vec(val) },
         40309 => h.config.tls.cacert_blob = unsafe { blob_to_vec(val) },
         40310 => ensure_proxy(h).tls.cacert_blob = unsafe { blob_to_vec(val) },
-        _ => {}
+        _ => return CurlCode::UnknownOption.code(),
     }
     CurlCode::Ok.code()
 }

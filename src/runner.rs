@@ -8,10 +8,12 @@ use crate::http_client::{check_proto_allowed, execute_http_with_options};
 use crate::http_pool::{HttpConnPool, ResponseSink, UploadSource};
 use crate::ipfs::rewrite_ipfs_url;
 use crate::ldap::execute_ldap;
-use crate::libcurl_gen::generate_libcurl_c;
+use crate::libcurl_gen::generate_libcurl_c_ops;
 use crate::mail::{execute_imap, execute_pop3, execute_smtp};
 use crate::progress::ProgressReporter;
-use crate::simple_protos::{execute_dict, execute_gopher, execute_mqtt, execute_rtsp, execute_telnet};
+use crate::simple_protos::{
+    execute_dict, execute_gopher, execute_mqtt_with_sink, execute_rtsp, execute_telnet_with_sink,
+};
 use crate::ssh::{execute_scp, execute_sftp};
 use crate::tftp::execute_tftp;
 use crate::trace::Tracer;
@@ -21,10 +23,10 @@ use crate::types::{
 use crate::urlglob::{ExpandedUrl, expand_url_glob};
 use crate::util::write_file_with_parents;
 use crate::writeout::format_write_out;
-use crate::ws::execute_websocket;
+use crate::ws::execute_websocket_with_sink;
 use std::collections::HashMap;
 use std::fs::{self, FileTimes, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -61,9 +63,9 @@ pub async fn run_global_config(global: &GlobalConfig) -> Result<()> {
     }
 
     if let Some(libcurl_path) = &global.libcurl_out
-        && let Some(first_op) = global.operations.first()
+        && !global.operations.is_empty()
     {
-        generate_libcurl_c(first_op, libcurl_path)?;
+        generate_libcurl_c_ops(&global.operations, libcurl_path)?;
     }
 
     let mut jobs = Vec::new();
@@ -291,6 +293,8 @@ struct RunnerOutputSink<'a> {
     final_path: Option<PathBuf>,
     raw_headers_captured: String,
     streamed: bool,
+    explicit_stdout: bool,
+    stdout_is_tty: bool,
 }
 
 impl<'a> RunnerOutputSink<'a> {
@@ -303,6 +307,8 @@ impl<'a> RunnerOutputSink<'a> {
             final_path: None,
             raw_headers_captured: String::new(),
             streamed: false,
+            explicit_stdout: job.output_template.as_deref() == Some("-"),
+            stdout_is_tty: io::stdout().is_terminal(),
         }
     }
 }
@@ -375,6 +381,12 @@ impl ResponseSink for RunnerOutputSink<'_> {
                 }
             }
             Some(OutputDest::Stdout) => {
+                if !self.explicit_stdout && self.stdout_is_tty && chunk.contains(&0) {
+                    return Err(RcurlError::new(
+                        CurlCode::WriteError,
+                        "Binary output can mess up your terminal. Use \"--output -\" to tell rcurl to output it to your terminal anyway, or consider \"--output <FILE>\" to save to a file.",
+                    ));
+                }
                 let mut stdout = io::stdout().lock();
                 stdout.write_all(chunk).map_err(|e| {
                     RcurlError::new(CurlCode::WriteError, format!("stdout write failed: {e}"))
@@ -521,7 +533,16 @@ async fn execute_single_job(
         "ws" | "wss" => {
             let url = make_url()?;
             let mut stats = base_stats();
-            let resp = execute_websocket(&url, &cfg, &cookies, tracer, &mut stats).await?;
+            let resp = execute_websocket_with_sink(
+                &url,
+                &cfg,
+                &cookies,
+                Some(&mut out_sink),
+                true,
+                tracer,
+                &mut stats,
+            )
+            .await?;
             Ok((stats, resp.body, resp.raw_headers, None, resp.headers))
         }
         "ftp" | "ftps" => {
@@ -583,7 +604,15 @@ async fn execute_single_job(
             let mut stats = base_stats();
             let resp = run_with_max_time(
                 cfg.max_time,
-                execute_telnet(&url, &cfg, upload_bytes.as_deref(), tracer, &mut stats),
+                execute_telnet_with_sink(
+                    &url,
+                    &cfg,
+                    upload_bytes.as_deref(),
+                    Some(&mut out_sink),
+                    true,
+                    tracer,
+                    &mut stats,
+                ),
             )
             .await?;
             Ok((stats, resp.body, resp.raw_headers, None, resp.headers))
@@ -611,7 +640,14 @@ async fn execute_single_job(
             let mut stats = base_stats();
             let resp = run_with_max_time(
                 cfg.max_time,
-                execute_mqtt(&url, &cfg, upload_bytes.as_deref(), tracer, &mut stats),
+                execute_mqtt_with_sink(
+                    &url,
+                    &cfg,
+                    upload_bytes.as_deref(),
+                    Some(&mut out_sink),
+                    tracer,
+                    &mut stats,
+                ),
             )
             .await?;
             Ok((stats, resp.body, resp.raw_headers, None, resp.headers))

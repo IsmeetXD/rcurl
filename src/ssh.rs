@@ -7,7 +7,9 @@ use crate::trace::Tracer;
 use crate::types::{HeaderItem, OperationConfig, ResumeOffset, TransferCallbacks, TransferStats};
 use base64::Engine;
 use md5::{Digest as _, Md5};
-use russh::client::{self, AuthResult, Handler};
+use russh::client::{self, AuthResult, Handler, KeyboardInteractiveAuthResponse};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::AgentClient;
 use russh::keys::{
     HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyBase64, PublicKeyOrCertificate,
     check_known_hosts, check_known_hosts_path, load_secret_key,
@@ -305,6 +307,10 @@ async fn establish_ssh_session(
         }
     }
 
+    if !authed && cfg.tls.client_key.is_none() {
+        authed = try_ssh_agent_auth(&mut session, &creds.username).await;
+    }
+
     if !authed && !creds.password.is_empty() {
         match session
             .authenticate_password(&creds.username, &creds.password)
@@ -321,6 +327,10 @@ async fn establish_ssh_session(
         }
     }
 
+    if !authed {
+        authed = try_ssh_keyboard_interactive(&mut session, &creds).await;
+    }
+
     if !authed
         && let Ok(AuthResult::Success) = session.authenticate_none(&creds.username).await
     {
@@ -335,6 +345,92 @@ async fn establish_ssh_session(
     }
 
     Ok((session, host))
+}
+
+#[cfg(unix)]
+async fn try_ssh_agent_auth(session: &mut client::Handle<SshClientHandler>, username: &str) -> bool {
+    let Ok(mut agent) = AgentClient::connect_env().await else {
+        return false;
+    };
+    let Ok(identities) = agent.request_identities().await else {
+        return false;
+    };
+    for identity in identities {
+        match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                let hash_alg = if key.algorithm().is_rsa() {
+                    session
+                        .best_supported_rsa_hash()
+                        .await
+                        .unwrap_or(None)
+                        .flatten()
+                } else {
+                    None
+                };
+                if let Ok(AuthResult::Success) = session
+                    .authenticate_publickey_with(username, key, hash_alg, &mut agent)
+                    .await
+                {
+                    return true;
+                }
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                let hash_alg = if certificate.algorithm().is_rsa() {
+                    session
+                        .best_supported_rsa_hash()
+                        .await
+                        .unwrap_or(None)
+                        .flatten()
+                } else {
+                    None
+                };
+                if let Ok(AuthResult::Success) = session
+                    .authenticate_certificate_with(username, certificate, hash_alg, &mut agent)
+                    .await
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+async fn try_ssh_agent_auth(_session: &mut client::Handle<SshClientHandler>, _username: &str) -> bool {
+    false
+}
+
+async fn try_ssh_keyboard_interactive(
+    session: &mut client::Handle<SshClientHandler>,
+    creds: &Credentials,
+) -> bool {
+    if creds.password.is_empty() {
+        return false;
+    }
+    let Ok(mut resp) = session
+        .authenticate_keyboard_interactive_start(&creds.username, None)
+        .await
+    else {
+        return false;
+    };
+    for _ in 0..4 {
+        match resp {
+            KeyboardInteractiveAuthResponse::Success => return true,
+            KeyboardInteractiveAuthResponse::Failure { .. } => return false,
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let answers: Vec<String> = prompts
+                    .iter()
+                    .map(|_| creds.password.clone())
+                    .collect();
+                match session.authenticate_keyboard_interactive_respond(answers).await {
+                    Ok(next) => resp = next,
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+    false
 }
 
 async fn resolve_sftp_path(sftp: &SftpSession, url: &Url) -> Result<String> {
